@@ -48,10 +48,7 @@ PlasmoidItem {
     }
 
     function refreshAll() {
-        runCmd("qdbus6 org.weave.Daemon1 /org/weave/Daemon1 org.weave.Daemon1.ListDevices");
-        runCmd("qdbus6 org.weave.Daemon1 /org/weave/Daemon1 org.weave.Daemon1.GetAudioRelayStatus");
-        runCmd("qdbus6 org.weave.Daemon1 /org/weave/Daemon1 org.weave.Daemon1.GetCameraStatus");
-        runCmd("qdbus6 org.weave.Daemon1 /org/weave/Daemon1 org.weave.Daemon1.GetDeskflowStatus");
+        runCmd("qdbus6 org.weave.Daemon1 /org/weave/Daemon1 org.weave.Daemon1.GetStatusSnapshot");
     }
 
     function startAudioWithMode(deviceId, mode) {
@@ -67,36 +64,24 @@ PlasmoidItem {
         onNewData: function(sourceName, data) {
             var out = (data["stdout"] || "").trim();
             var exitCode = data["exit code"];
-            if (sourceName.indexOf("ListDevices") !== -1) {
+            if (sourceName.indexOf("GetStatusSnapshot") !== -1) {
                 if (exitCode === 0 && out.length > 0) {
                     try {
-                        root.devices = JSON.parse(out);
+                        var snap = JSON.parse(out);
+                        root.devices = snap.devices || [];
+                        if (snap.audio) {
+                            root.audioStatus = snap.audio;
+                            if (snap.audio.mode && snap.audio.mode.length > 0) {
+                                root.selectedAudioMode = snap.audio.mode;
+                            }
+                        }
+                        if (snap.camera) root.cameraStatus = snap.camera;
+                        if (snap.deskflow) root.deskflowStatus = snap.deskflow;
                         root.daemonOnline = true;
                     } catch (e) {}
                 } else {
                     root.daemonOnline = false;
                     root.devices = [];
-                }
-            } else if (sourceName.indexOf("GetAudioRelayStatus") !== -1) {
-                if (exitCode === 0 && out.length > 0) {
-                    try {
-                        root.audioStatus = JSON.parse(out);
-                        if (root.audioStatus.mode && root.audioStatus.mode.length > 0) {
-                            root.selectedAudioMode = root.audioStatus.mode;
-                        }
-                    } catch (e) {}
-                }
-            } else if (sourceName.indexOf("GetCameraStatus") !== -1) {
-                if (exitCode === 0 && out.length > 0) {
-                    try {
-                        root.cameraStatus = JSON.parse(out);
-                    } catch (e) {}
-                }
-            } else if (sourceName.indexOf("GetDeskflowStatus") !== -1) {
-                if (exitCode === 0 && out.length > 0) {
-                    try {
-                        root.deskflowStatus = JSON.parse(out);
-                    } catch (e) {}
                 }
             } else if (sourceName.indexOf("SetAudioRelayVolume") === -1) {
                 refreshTimer.restart();
@@ -105,9 +90,10 @@ PlasmoidItem {
         }
     }
 
+    // Ultra-light polling: 3s ONLY while the popup is open; 30s when collapsed (~97% fewer forks!)
     Timer {
         id: pollTimer
-        interval: 3500
+        interval: root.expanded ? 3000 : 30000
         running: true
         repeat: true
         triggeredOnStart: true

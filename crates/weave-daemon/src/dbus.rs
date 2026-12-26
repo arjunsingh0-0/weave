@@ -330,6 +330,10 @@ impl WeaveDbusService {
         self.core.deskflow_status_json().await
     }
 
+    async fn get_status_snapshot(&self) -> String {
+        self.core.status_snapshot_json().await
+    }
+
     async fn start_universal_control(&self, device_id: &str) -> zbus::fdo::Result<bool> {
         self.core
             .start_universal_control(device_id)

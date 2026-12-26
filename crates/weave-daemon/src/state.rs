@@ -340,8 +340,9 @@ impl WeaveCore {
         }
         let addr_str = format!("{}:{}", from.ip(), beacon.tcp_port);
         let is_trusted = self.trusted.read().await.contains_key(&beacon.device_id);
-        let should_connect = {
+        let (should_connect, changed) = {
             let mut peers = self.peers.write().await;
+            let existed = peers.contains_key(&beacon.device_id);
             let entry = peers.entry(beacon.device_id.clone()).or_insert_with(|| LivePeer {
                 info: DeviceInfo {
                     device_id: beacon.device_id.clone(),
@@ -362,16 +363,29 @@ impl WeaveCore {
                 pairing_pending: false,
                 last_seen: Utc::now(),
             });
-            entry.info.device_name = beacon.device_name;
-            entry.info.battery_percent = beacon.battery_percent;
-            entry.address = Some(addr_str.clone());
+            let mut dirty = !existed;
+            if entry.info.device_name != beacon.device_name {
+                entry.info.device_name = beacon.device_name;
+                dirty = true;
+            }
+            if entry.info.battery_percent != beacon.battery_percent {
+                entry.info.battery_percent = beacon.battery_percent;
+                dirty = true;
+            }
+            if entry.address.as_deref() != Some(addr_str.as_str()) {
+                entry.address = Some(addr_str.clone());
+            }
             entry.last_seen = Utc::now();
 
             // Tie-breaker avoids simultaneous dual connections between two trusted peers.
-            is_trusted && entry.tx.is_none() && self.identity.device_id < beacon.device_id
+            let conn_needed =
+                is_trusted && entry.tx.is_none() && self.identity.device_id < beacon.device_id;
+            (conn_needed, dirty)
         };
 
-        let _ = self.events.send(DaemonEvent::DevicesChanged);
+        if changed {
+            let _ = self.events.send(DaemonEvent::DevicesChanged);
+        }
         if should_connect {
             let mut in_flight = self.connecting_peers.write().await;
             if in_flight.insert(beacon.device_id.clone()) {
@@ -518,6 +532,7 @@ impl WeaveCore {
                 }
             };
             if still_current {
+                core.universal_control.on_peer_disconnected(&peer_id).await;
                 if core.camera.is_active().await {
                     core.camera.stop().await;
                 }
@@ -1182,46 +1197,75 @@ impl WeaveCore {
                 "start" => {
                     let core = Arc::clone(self);
                     let pid = peer_id.to_string();
-                    tokio::spawn(async move {
-                        match core
-                            .universal_control
-                            .start_client(pid.clone(), edge.clone())
-                            .await
-                        {
-                            Ok(()) => {
-                                let _ = core
-                                    .send_to_peer(
-                                        &pid,
-                                        WeaveMessage::UniversalControl {
-                                            action: "ready".into(),
-                                            message: "RemoteDesktop active".into(),
-                                            edge,
-                                            pos_norm: 0.5,
-                                        },
-                                    )
-                                    .await;
+                    let peer_tx_opt = self
+                        .peers
+                        .read()
+                        .await
+                        .get(peer_id)
+                        .and_then(|p| p.tx.clone());
+                    if let Some(peer_tx) = peer_tx_opt {
+                        tokio::spawn(async move {
+                            match core
+                                .universal_control
+                                .start_client(pid.clone(), edge.clone(), peer_tx)
+                                .await
+                            {
+                                Ok(()) => {
+                                    let _ = core
+                                        .send_to_peer(
+                                            &pid,
+                                            WeaveMessage::UniversalControl {
+                                                action: "ready".into(),
+                                                message: "RemoteDesktop active".into(),
+                                                edge,
+                                                pos_norm: 0.5,
+                                            },
+                                        )
+                                        .await;
+                                }
+                                Err(e) => {
+                                    warn!("Universal Control client start failed: {e}");
+                                    let _ = core
+                                        .send_to_peer(
+                                            &pid,
+                                            WeaveMessage::UniversalControl {
+                                                action: "error".into(),
+                                                message: e.to_string(),
+                                                edge: String::new(),
+                                                pos_norm: 0.5,
+                                            },
+                                        )
+                                        .await;
+                                }
                             }
-                            Err(e) => {
-                                warn!("Universal Control client start failed: {e}");
-                                let _ = core
-                                    .send_to_peer(
-                                        &pid,
-                                        WeaveMessage::UniversalControl {
-                                            action: "error".into(),
-                                            message: e.to_string(),
-                                            edge: String::new(),
-                                            pos_norm: 0.5,
-                                        },
-                                    )
-                                    .await;
-                            }
-                        }
-                    });
+                        });
+                    }
                 }
                 "enter" => {
-                    self.universal_control
+                    let ok = self
+                        .universal_control
                         .handle_client_enter(&edge, pos_norm)
                         .await;
+                    if !ok {
+                        // Client RemoteDesktop not ready yet -> immediately bounce cursor back!
+                        let _ = self
+                            .send_to_peer(
+                                peer_id,
+                                WeaveMessage::UniversalControl {
+                                    action: "leave".into(),
+                                    message: "RemoteDesktop not ready".into(),
+                                    edge,
+                                    pos_norm,
+                                },
+                            )
+                            .await;
+                    }
+                }
+                "enter_ack" => {
+                    self.universal_control.handle_enter_ack().await;
+                }
+                "release_keys" => {
+                    self.universal_control.handle_release_keys().await;
                 }
                 "leave" => {
                     self.universal_control.handle_peer_leave(pos_norm).await;
@@ -1238,23 +1282,10 @@ impl WeaveCore {
                 code,
                 state,
             } => {
-                if let Some((srv_peer_id, return_norm)) = self
-                    .universal_control
-                    .inject_event(&kind, dx, dy, code, state)
-                    .await
-                {
-                    let _ = self
-                        .send_to_peer(
-                            &srv_peer_id,
-                            WeaveMessage::UniversalControl {
-                                action: "leave".into(),
-                                message: String::new(),
-                                edge: String::new(),
-                                pos_norm: return_norm,
-                            },
-                        )
-                        .await;
-                }
+                // O(1) non-blocking enqueue onto dedicated cached-proxy worker (NEVER stalls TCP!)
+                self.universal_control
+                    .enqueue_event(kind, dx, dy, code, state)
+                    .await;
             }
         }
         Ok(())
@@ -1862,6 +1893,31 @@ impl WeaveCore {
 
     pub async fn deskflow_status_json(&self) -> String {
         self.universal_control.status_json().await
+    }
+
+    /// Single-call combined snapshot for KDE Plasma 6 & status panels (replaces 4 separate D-Bus calls!).
+    pub async fn status_snapshot_json(&self) -> String {
+        let devices = self.list_devices().await;
+        let audio: serde_json::Value =
+            serde_json::from_str(&self.audio_relay_status_json().await).unwrap_or_default();
+        let camera: serde_json::Value =
+            serde_json::from_str(&self.camera_status_json().await).unwrap_or_default();
+        let deskflow: serde_json::Value =
+            serde_json::from_str(&self.deskflow_status_json().await).unwrap_or_default();
+        serde_json::json!({
+            "devices": devices,
+            "audio": audio,
+            "camera": camera,
+            "deskflow": deskflow,
+        })
+        .to_string()
+    }
+
+    /// Cleanly releases all OS resources (InputCapture, RemoteDesktop, Audio Relay sink, Camera) on exit.
+    pub async fn shutdown(&self) {
+        self.stop_deskflow().await;
+        self.stop_audio_relay().await;
+        self.stop_all_camera().await;
     }
 
     pub async fn start_universal_control(self: &Arc<Self>, device_id: &str) -> Result<()> {

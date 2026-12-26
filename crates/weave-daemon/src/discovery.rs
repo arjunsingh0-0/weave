@@ -28,7 +28,7 @@ pub async fn run_discovery(core: Arc<WeaveCore>, discovery_port: u16) -> Result<
     let bcast_target = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, discovery_port));
 
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(3));
+        let mut interval = tokio::time::interval(Duration::from_secs(6));
         loop {
             interval.tick().await;
             let info = tx_core.local_device_info().await;
