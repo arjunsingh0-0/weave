@@ -652,14 +652,14 @@ PlasmoidItem {
                                     Text {
                                         text: modelData.device_name
                                         color: root.colText
-                                        font.pixelSize: 12.5
+                                        font.pixelSize: 13
                                         font.weight: Font.DemiBold
                                         elide: Text.ElideRight
                                         Layout.fillWidth: true
                                     }
                                     Text {
                                         color: root.colMuted
-                                        font.pixelSize: 10.5
+                                        font.pixelSize: 11
                                         elide: Text.ElideRight
                                         Layout.fillWidth: true
                                         text: (modelData.os_name || "Device") + (isOnline ? " · Connected" : " · Offline")
@@ -719,7 +719,7 @@ PlasmoidItem {
                                             id: pillLbl
                                             anchors.centerIn: parent
                                             text: modelData.label
-                                            font.pixelSize: 10.5
+                                            font.pixelSize: 11
                                             font.weight: Font.Medium
                                             color: root.colText
                                         }
@@ -774,7 +774,7 @@ PlasmoidItem {
                                 text: (root.clipboardVault.length > 0 && root.clipboardVault[0].is_otp)
                                     ? ("2FA CODE · " + root.clipboardVault[0].from_device)
                                     : ("CLIPBOARD · " + (root.clipboardVault.length > 0 ? root.clipboardVault[0].from_device : ""))
-                                font.pixelSize: 9.5
+                                font.pixelSize: 10
                                 font.weight: Font.Bold
                                 color: (root.clipboardVault.length > 0 && root.clipboardVault[0].is_otp) ? root.colMintLight : root.colMuted
                                 elide: Text.ElideRight
@@ -782,7 +782,7 @@ PlasmoidItem {
                             }
                             Text {
                                 text: root.clipboardVault.length > 0 ? root.clipboardVault[0].text : ""
-                                font.pixelSize: 11.5
+                                font.pixelSize: 12
                                 color: root.colText
                                 elide: Text.ElideRight
                                 Layout.fillWidth: true
@@ -791,7 +791,7 @@ PlasmoidItem {
 
                         Text {
                             text: "Copy"
-                            font.pixelSize: 10.5
+                            font.pixelSize: 11
                             font.weight: Font.DemiBold
                             color: root.colMintLight
                         }
