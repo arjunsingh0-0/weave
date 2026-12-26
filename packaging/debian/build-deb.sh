@@ -20,9 +20,11 @@ trap 'rm -rf "$STAGE"' EXIT
 
 mkdir -p "$STAGE/data/usr/bin" \
          "$STAGE/data/usr/share/applications" \
+         "$STAGE/data/usr/share/icons/hicolor/scalable/apps" \
          "$STAGE/data/usr/share/gnome-shell/extensions/weave@weave.local" \
          "$STAGE/data/usr/share/nautilus-python/extensions" \
          "$STAGE/data/usr/share/plasma/plasmoids/org.weave.plasma/contents/ui" \
+         "$STAGE/data/usr/share/plasma/plasmoids/org.weave.plasma/contents/icons" \
          "$STAGE/data/usr/share/kio/servicemenus" \
          "$STAGE/data/usr/share/weave" \
          "$STAGE/data/usr/lib/systemd/user" \
@@ -34,6 +36,10 @@ install -m 755 "$ROOT_DIR/apps/weave-settings/weave-settings" "$STAGE/data/usr/b
 install -m 755 "$ROOT_DIR/apps/weave-control/weave-control" "$STAGE/data/usr/bin/weave-control"
 install -m 644 "$ROOT_DIR/apps/weave-settings/org.weave.Settings.desktop" \
   "$STAGE/data/usr/share/applications/org.weave.Settings.desktop"
+install -m 644 "$ROOT_DIR/assets/icons/org.weave.svg" \
+  "$STAGE/data/usr/share/icons/hicolor/scalable/apps/org.weave.svg"
+install -m 644 "$ROOT_DIR/assets/icons/org.weave-symbolic.svg" \
+  "$STAGE/data/usr/share/icons/hicolor/scalable/apps/org.weave-symbolic.svg"
 
 install -m 644 "$ROOT_DIR/gnome-extension/weave@weave.local/metadata.json" \
   "$STAGE/data/usr/share/gnome-shell/extensions/weave@weave.local/metadata.json"
@@ -49,6 +55,8 @@ install -m 644 "$ROOT_DIR/kde-plasmoid/org.weave.plasma/metadata.json" \
   "$STAGE/data/usr/share/plasma/plasmoids/org.weave.plasma/metadata.json"
 install -m 644 "$ROOT_DIR/kde-plasmoid/org.weave.plasma/contents/ui/main.qml" \
   "$STAGE/data/usr/share/plasma/plasmoids/org.weave.plasma/contents/ui/main.qml"
+install -m 644 "$ROOT_DIR/kde-plasmoid/org.weave.plasma/contents/icons/weave-symbolic.svg" \
+  "$STAGE/data/usr/share/plasma/plasmoids/org.weave.plasma/contents/icons/weave-symbolic.svg"
 install -m 755 "$ROOT_DIR/integrations/dolphin/weave-airdrop.desktop" \
   "$STAGE/data/usr/share/kio/servicemenus/weave-airdrop.desktop"
 

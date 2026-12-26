@@ -1,0 +1,22 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Canonical Weave Logo C: Tri-Mesh Knot centered cleanly inside 72dp adaptive safe zone -->
+    <path
+        android:pathData="M54,31 A12,12 0 1,0 54,55 A12,12 0 1,0 54,31 Z"
+        android:strokeWidth="5.2"
+        android:strokeColor="#FFFFFFFF"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M43.6,49 A12,12 0 1,0 43.6,73 A12,12 0 1,0 43.6,49 Z"
+        android:strokeWidth="5.2"
+        android:strokeColor="#D1FFFFFF"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M64.4,49 A12,12 0 1,0 64.4,73 A12,12 0 1,0 64.4,49 Z"
+        android:strokeWidth="5.2"
+        android:strokeColor="#99FFFFFF"
+        android:fillColor="#00000000" />
+</vector>

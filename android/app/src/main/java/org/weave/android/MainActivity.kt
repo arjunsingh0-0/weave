@@ -15,8 +15,11 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -95,19 +98,20 @@ import org.weave.android.service.WeaveClipboardAccessibilityService
 import org.weave.android.service.WeaveNotificationListener
 import org.weave.android.service.WeaveService
 
+// Unified Weave Brand Theme: Titanium & Mint (matches CachyOS KDE + Ubuntu GNOME)
 private val WeaveDarkScheme = darkColorScheme(
-    primary = Color(0xFF2DD4BF),
-    onPrimary = Color(0xFF06201E),
+    primary = Color(0xFF14B8A6),
+    onPrimary = Color(0xFF061A18),
     primaryContainer = Color(0xFF134E4A),
     onPrimaryContainer = Color(0xFFCCFBF1),
-    secondary = Color(0xFF38BDF8),
-    background = Color(0xFF0A0E16),
-    surface = Color(0xFF111723),
-    surfaceVariant = Color(0xFF1B2436),
-    onBackground = Color(0xFFF1F5F9),
-    onSurface = Color(0xFFF1F5F9),
-    onSurfaceVariant = Color(0xFF94A3B8),
-    outline = Color(0xFF263248),
+    secondary = Color(0xFF2DD4BF),
+    background = Color(0xFF131315),
+    surface = Color(0xFF18181B),
+    surfaceVariant = Color(0xFF202024),
+    onBackground = Color(0xFFF4F4F6),
+    onSurface = Color(0xFFF4F4F6),
+    onSurfaceVariant = Color(0xFFA1A1AA),
+    outline = Color(0xFF2E2E35),
 )
 
 class MainActivity : ComponentActivity() {
@@ -314,58 +318,98 @@ private fun MeshTab(
         contentPadding = PaddingValues(vertical = 18.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        // Brand Hero Card
+        // Unified Titanium & Mint Brand Hero Card with Tri-Mesh Knot Logo
         item {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(24.dp))
+                    .clip(RoundedCornerShape(22.dp))
                     .background(
                         Brush.linearGradient(
-                            colors = listOf(Color(0xFF132A3A), Color(0xFF111827)),
+                            colors = listOf(Color(0xFF1C2928), Color(0xFF1E1E22)),
                         ),
                     )
-                    .border(1.dp, Color(0xFF2DD4BF).copy(alpha = 0.25f), RoundedCornerShape(24.dp))
-                    .padding(20.dp),
+                    .border(1.dp, Color(0xFF2DD4BF).copy(alpha = 0.28f), RoundedCornerShape(22.dp))
+                    .padding(18.dp),
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Column {
-                            Text(
-                                "Weave",
-                                style = MaterialTheme.typography.headlineMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = Color.White,
-                            )
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            // Tri-Mesh Knot Squircle Badge
+                            Box(
+                                modifier = Modifier
+                                    .size(42.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(
+                                        Brush.linearGradient(
+                                            colors = listOf(Color(0xFF2DD4BF), Color(0xFF0D9488)),
+                                        ),
+                                    ),
+                                contentAlignment = Alignment.Center,
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(8.dp)
-                                        .clip(CircleShape)
-                                        .background(if (connectedCount > 0) Color(0xFF22C55E) else Color(0xFFF59E0B)),
-                                )
+                                Canvas(modifier = Modifier.size(26.dp)) {
+                                    val r = size.minDimension * 0.22f
+                                    val stroke = Stroke(width = size.minDimension * 0.11f)
+                                    drawCircle(
+                                        color = Color.White,
+                                        radius = r,
+                                        center = Offset(size.width * 0.50f, size.height * 0.34f),
+                                        style = stroke,
+                                    )
+                                    drawCircle(
+                                        color = Color.White.copy(alpha = 0.82f),
+                                        radius = r,
+                                        center = Offset(size.width * 0.34f, size.height * 0.62f),
+                                        style = stroke,
+                                    )
+                                    drawCircle(
+                                        color = Color.White.copy(alpha = 0.58f),
+                                        radius = r,
+                                        center = Offset(size.width * 0.66f, size.height * 0.62f),
+                                        style = stroke,
+                                    )
+                                }
+                            }
+                            Column {
                                 Text(
-                                    if (connectedCount > 0) "$connectedCount Linux device${if (connectedCount > 1) "s" else ""} linked"
-                                    else "Scanning encrypted LAN mesh…",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = Color(0xFFCBD5E1),
+                                    "Weave",
+                                    style = MaterialTheme.typography.titleLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color(0xFFFAFAFA),
                                 )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(7.dp)
+                                            .clip(CircleShape)
+                                            .background(if (connectedCount > 0) Color(0xFF30D158) else Color(0xFFF59E0B)),
+                                    )
+                                    Text(
+                                        if (connectedCount > 0) "$connectedCount Linux device${if (connectedCount > 1) "s" else ""} linked"
+                                        else "Scanning encrypted LAN mesh…",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = Color(0xFFA1A1AA),
+                                    )
+                                }
                             }
                         }
                         Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = Color(0xFF2DD4BF).copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(999.dp),
+                            color = Color(0xFF14B8A6).copy(alpha = 0.16f),
                         ) {
                             Text(
                                 "E2EE",
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = Color(0xFF2DD4BF),
                                 fontWeight = FontWeight.SemiBold,
@@ -377,18 +421,22 @@ private fun MeshTab(
                         FilledTonalButton(
                             onClick = onPushClipboard,
                             modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(14.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = Color(0xFF27272B),
+                                contentColor = Color(0xFFF4F4F6),
+                            ),
                         ) {
-                            Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
                             Text("Sync Clip")
                         }
                         OutlinedButton(
                             onClick = { WeaveService.instance?.startRouterlessP2pHotspot() },
                             modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(14.dp),
+                            shape = RoundedCornerShape(12.dp),
                         ) {
-                            Icon(Icons.Rounded.WifiTethering, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(Icons.Rounded.WifiTethering, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
                             Text("Direct P2P")
                         }
@@ -400,9 +448,11 @@ private fun MeshTab(
         if (updateTag != null) {
             item {
                 Card(
-                    shape = RoundedCornerShape(20.dp),
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFF1E3A5F)),
-                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(18.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF163432)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, Color(0xFF2DD4BF).copy(alpha = 0.35f), RoundedCornerShape(18.dp)),
                 ) {
                     Row(
                         modifier = Modifier

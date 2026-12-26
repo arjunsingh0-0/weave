@@ -2,7 +2,7 @@ use anyhow::{Result, anyhow};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -11,7 +11,7 @@ use tokio::fs::File;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio::sync::{RwLock, broadcast, mpsc};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 use weave_protocol::{
     ClipboardPayload, DeviceIdentity, DeviceInfo, DeviceKind, DiscoveryBeacon, EncryptedChannel,
@@ -21,7 +21,7 @@ use weave_protocol::{
 
 use crate::audio::CallAudioCoordinator;
 use crate::audio_relay::{AUDIO_RELAY_UDP_PORT, AudioRelayEngine};
-use crate::camera::{ContinuityCameraBridge, LocalWebcamStreamer};
+use crate::camera::{CameraDemandEvent, CameraSlot, ContinuityCameraBridge, LocalWebcamStreamer};
 use crate::config::{ConfigStore, TrustedPeer, WeaveSettings, build_local_device_info};
 use crate::file_server::LinuxFileServer;
 use crate::hotspot;
@@ -183,6 +183,15 @@ struct PendingIncomingOffer {
     offer: FileOffer,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ClipboardVaultEntry {
+    pub id: String,
+    pub text: String,
+    pub from_device: String,
+    pub is_otp: bool,
+    pub created_at: DateTime<Utc>,
+}
+
 pub struct WeaveCore {
     pub config: ConfigStore,
     pub identity: DeviceIdentity,
@@ -193,9 +202,12 @@ pub struct WeaveCore {
     pub camera: Arc<ContinuityCameraBridge>,
     pub webcam_sender: Arc<LocalWebcamStreamer>,
     pub universal_control: Arc<UniversalControlEngine>,
+    camera_demand_tx: mpsc::Sender<CameraDemandEvent>,
     local_file_server: RwLock<Option<Arc<LinuxFileServer>>>,
     audio_relay_peer: RwLock<Option<(String, String, String)>>, // (peer_id, peer_name, direction)
     camera_peer: RwLock<Option<(String, String, String)>>,      // (peer_id, peer_name, "receiving" | "sending")
+    clipboard_vault: RwLock<VecDeque<ClipboardVaultEntry>>,
+    low_battery_notified: RwLock<HashSet<String>>,
     settings: RwLock<WeaveSettings>,
     trusted: RwLock<HashMap<String, TrustedPeer>>,
     peers: RwLock<HashMap<String, LivePeer>>,
@@ -244,7 +256,8 @@ impl WeaveCore {
         }
 
         let (events, _) = broadcast::channel(128);
-        Arc::new(Self {
+        let (camera_demand_tx, mut camera_demand_rx) = mpsc::channel::<CameraDemandEvent>(32);
+        let core = Arc::new(Self {
             config,
             identity,
             tcp_port,
@@ -254,9 +267,12 @@ impl WeaveCore {
             camera: ContinuityCameraBridge::new(),
             webcam_sender: LocalWebcamStreamer::new(),
             universal_control: UniversalControlEngine::new(),
+            camera_demand_tx,
             local_file_server: RwLock::new(None),
             audio_relay_peer: RwLock::new(None),
             camera_peer: RwLock::new(None),
+            clipboard_vault: RwLock::new(VecDeque::with_capacity(16)),
+            low_battery_notified: RwLock::new(HashSet::new()),
             settings: RwLock::new(settings),
             trusted: RwLock::new(trusted_map),
             peers: RwLock::new(peers),
@@ -270,7 +286,97 @@ impl WeaveCore {
             pending_proximity_nonce: RwLock::new(None),
             connecting_peers: RwLock::new(HashSet::new()),
             next_session_id: AtomicU64::new(1),
-        })
+        });
+
+        // On-demand kernel inotify camera activator: remote cameras stay OFF until Google Meet /
+        // Chrome / OBS opens /dev/video10 or /dev/video11, and turn OFF automatically 1.4s after close!
+        let cam_core = Arc::clone(&core);
+        tokio::spawn(async move {
+            while let Some(ev) = camera_demand_rx.recv().await {
+                match ev {
+                    CameraDemandEvent::Start {
+                        slot,
+                        peer_id,
+                        include_mic,
+                    } => {
+                        if !cam_core.settings.read().await.continuity_camera {
+                            continue;
+                        }
+                        let peer_name = cam_core
+                            .peers
+                            .read()
+                            .await
+                            .get(&peer_id)
+                            .map(|p| p.info.device_name.clone())
+                            .unwrap_or_else(|| slot.label().to_string());
+                        info!(
+                            "App opened {} — auto-starting live camera from {}",
+                            slot.label(),
+                            peer_name
+                        );
+                        cam_core.camera.set_slot_streaming(slot, &peer_id, true).await;
+                        *cam_core.camera_peer.write().await =
+                            Some((peer_id.clone(), peer_name.clone(), "receiving".into()));
+                        let _ = cam_core
+                            .send_to_peer(
+                                &peer_id,
+                                WeaveMessage::CameraControl {
+                                    action: "start".into(),
+                                    lens: Some("rear_wide".into()),
+                                    torch: Some(false),
+                                    include_mic: Some(include_mic),
+                                },
+                            )
+                            .await;
+                        let _ = cam_core.events.send(DaemonEvent::CameraStatusChanged {
+                            from_device_id: peer_id,
+                            from_device_name: peer_name,
+                            active: true,
+                            lens: slot.label().into(),
+                            torch: false,
+                        });
+                    }
+                    CameraDemandEvent::Stop { slot, peer_id } => {
+                        let peer_name = cam_core
+                            .peers
+                            .read()
+                            .await
+                            .get(&peer_id)
+                            .map(|p| p.info.device_name.clone())
+                            .unwrap_or_else(|| slot.label().to_string());
+                        info!(
+                            "All apps closed {} — auto-stopping remote camera on {}",
+                            slot.label(),
+                            peer_name
+                        );
+                        cam_core.camera.set_slot_streaming(slot, &peer_id, false).await;
+                        let _ = cam_core
+                            .send_to_peer(
+                                &peer_id,
+                                WeaveMessage::CameraControl {
+                                    action: "stop".into(),
+                                    lens: None,
+                                    torch: Some(false),
+                                    include_mic: Some(false),
+                                },
+                            )
+                            .await;
+                        if !cam_core.camera.is_active().await && !cam_core.webcam_sender.is_active().await {
+                            *cam_core.camera_peer.write().await = None;
+                        }
+                        let _ = cam_core.events.send(DaemonEvent::CameraStatusChanged {
+                            from_device_id: peer_id,
+                            from_device_name: peer_name,
+                            active: false,
+                            lens: slot.label().into(),
+                            torch: false,
+                        });
+                    }
+                }
+            }
+        });
+
+        core
     }
 
     pub async fn set_local_file_server(&self, srv: Arc<LinuxFileServer>) {
@@ -479,6 +585,52 @@ impl WeaveCore {
         info!("encrypted session #{my_session_id} established with {peer_name} ({peer_id}), SAS={sas_code}");
         if self.trusted.read().await.contains_key(&peer_id) {
             self.announce_file_server_to(&peer_id).await;
+            // Auto-arm this trusted peer's dedicated standby virtual camera slot
+            // (Phone -> /dev/video10, Desktop -> /dev/video11) with LED OFF until Meet/OBS opens it!
+            if self.settings.read().await.continuity_camera {
+                let slot = CameraSlot::from_device_kind(&format!("{:?}", peer.kind));
+                let arm_core = Arc::clone(self);
+                let arm_pid = peer_id.clone();
+                let arm_name = peer_name.clone();
+                tokio::spawn(async move {
+                    if let Ok((path, already_busy, _)) = arm_core
+                        .camera
+                        .arm_slot(slot, &arm_pid, &arm_name, true, arm_core.camera_demand_tx.clone())
+                        .await
+                    {
+                        if already_busy {
+                            let _ = arm_core
+                                .camera_demand_tx
+                                .try_send(CameraDemandEvent::Start {
+                                    slot,
+                                    peer_id: arm_pid,
+                                    include_mic: true,
+                                });
+                        } else {
+                            debug!("Standby camera {} ready on {} for {}", slot.label(), path, arm_name);
+                        }
+                    }
+                });
+            }
+            // Gentle one-shot low-battery nudge (<= 15% and not charging)
+            if let Some(pct) = peer.battery_percent {
+                if pct <= 15 && peer.charging != Some(true) {
+                    let mut notified = self.low_battery_notified.write().await;
+                    if notified.insert(peer_id.clone()) {
+                        let _ = self.events.send(DaemonEvent::NotificationReceived {
+                            from_device_id: peer_id.clone(),
+                            from_device_name: peer_name.clone(),
+                            notification_id: format!("low-bat-{peer_id}"),
+                            app_name: "Weave Battery".into(),
+                            title: format!("{peer_name} Low Battery ({pct}%)"),
+                            body: "Plug in soon to keep Continuity active.".into(),
+                            can_reply: false,
+                        });
+                    }
+                } else if pct >= 25 {
+                    self.low_battery_notified.write().await.remove(&peer_id);
+                }
+            }
         }
         let _ = self.events.send(DaemonEvent::DevicesChanged);
 
@@ -533,8 +685,15 @@ impl WeaveCore {
             };
             if still_current {
                 core.universal_control.on_peer_disconnected(&peer_id).await;
-                if core.camera.is_active().await {
-                    core.camera.stop().await;
+                core.camera.disarm_peer(&peer_id).await;
+                let clear_cam_peer = core
+                    .camera_peer
+                    .read()
+                    .await
+                    .as_ref()
+                    .is_some_and(|(pid, _, _)| pid == &peer_id);
+                if clear_cam_peer {
+                    *core.camera_peer.write().await = None;
                 }
                 let stop_relay = core
                     .audio_relay_peer
@@ -632,11 +791,14 @@ impl WeaveCore {
                     *last = Some(payload.content_hash.clone());
                 }
                 if let Some(text) = payload.text {
+                    let otp_code = payload.otp_code.unwrap_or_default();
+                    self.record_clipboard_vault(text.clone(), peer_name.clone(), !otp_code.is_empty())
+                        .await;
                     let _ = self.events.send(DaemonEvent::ClipboardReceived {
                         from_device_id: peer_id.to_string(),
                         from_device_name: peer_name,
                         text,
-                        otp_code: payload.otp_code.unwrap_or_default(),
+                        otp_code,
                     });
                 } else if let Some(data_b64) = payload.data_b64 {
                     let _ = self.events.send(DaemonEvent::ClipboardImageReceived {
@@ -760,6 +922,8 @@ impl WeaveCore {
                     // Also auto-extract 2FA OTP from incoming SMS notifications into clipboard!
                     if let Some(otp) = weave_protocol::detect_otp_code(&body) {
                         if self.settings.read().await.clipboard_sync {
+                            self.record_clipboard_vault(otp.clone(), format!("{peer_name} · 2FA"), true)
+                                .await;
                             let _ = self.events.send(DaemonEvent::ClipboardReceived {
                                 from_device_id: peer_id.to_string(),
                                 from_device_name: peer_name.clone(),
@@ -888,8 +1052,19 @@ impl WeaveCore {
                 ..
             } => {
                 if !active {
-                    self.camera.stop().await;
-                    *self.camera_peer.write().await = None;
+                    let kind_str = self
+                        .peers
+                        .read()
+                        .await
+                        .get(peer_id)
+                        .map(|p| format!("{:?}", p.info.kind))
+                        .unwrap_or_else(|| "phone".into());
+                    let slot = CameraSlot::from_device_kind(&kind_str);
+                    // Stop live streaming on this peer's slot while keeping standby virtual device clean!
+                    self.camera.set_slot_streaming(slot, peer_id, false).await;
+                    if !self.camera.is_active().await && !self.webcam_sender.is_active().await {
+                        *self.camera_peer.write().await = None;
+                    }
                 }
                 let _ = self.events.send(DaemonEvent::CameraStatusChanged {
                     from_device_id: peer_id.to_string(),
@@ -901,17 +1076,12 @@ impl WeaveCore {
             }
             WeaveMessage::CameraFrame { jpeg_b64, .. } => {
                 if self.settings.read().await.continuity_camera {
-                    if !self.camera.is_active().await {
-                        if let Err(e) = self.camera.start(&peer_name, true).await {
-                            warn!("Continuity Camera start failed: {e}");
-                        }
-                    }
-                    let _ = self.camera.push_jpeg_frame_b64(&jpeg_b64).await;
+                    let _ = self.camera.push_jpeg_frame_b64(peer_id, &jpeg_b64).await;
                 }
             }
             WeaveMessage::CameraAudioFrame { pcm16_b64, .. } => {
                 if self.settings.read().await.continuity_camera {
-                    let _ = self.camera.push_pcm16_audio_b64(&pcm16_b64).await;
+                    let _ = self.camera.push_pcm16_audio_b64(peer_id, &pcm16_b64).await;
                 }
             }
             WeaveMessage::HotspotRequest { .. } => {
@@ -1392,11 +1562,44 @@ impl WeaveCore {
         Ok(())
     }
 
-    pub async fn push_clipboard(&self, text: String) -> Result<()> {
+    async fn record_clipboard_vault(self: &Arc<Self>, text: String, from_device: String, is_otp: bool) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed.len() > 2000 {
+            return;
+        }
+        let entry_id = Uuid::new_v4().to_string();
+        {
+            let mut vault = self.clipboard_vault.write().await;
+            if vault.front().is_some_and(|e| e.text == trimmed) {
+                return;
+            }
+            vault.push_front(ClipboardVaultEntry {
+                id: entry_id.clone(),
+                text: trimmed.to_string(),
+                from_device,
+                is_otp,
+                created_at: Utc::now(),
+            });
+            while vault.len() > 15 {
+                vault.pop_back();
+            }
+        }
+        // Privacy guard: auto-evict 2FA OTP codes from vault after 90 seconds!
+        if is_otp {
+            let core = Arc::clone(self);
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(90)).await;
+                let mut vault = core.clipboard_vault.write().await;
+                vault.retain(|e| e.id != entry_id);
+            });
+        }
+    }
+
+    pub async fn push_clipboard(self: &Arc<Self>, text: String) -> Result<()> {
         if !self.settings.read().await.clipboard_sync {
             return Ok(());
         }
-        let payload = ClipboardPayload::from_text(text);
+        let payload = ClipboardPayload::from_text(text.clone());
         {
             let mut last = self.last_clipboard_hash.write().await;
             if last.as_deref() == Some(payload.content_hash.as_str()) {
@@ -1404,6 +1607,9 @@ impl WeaveCore {
             }
             *last = Some(payload.content_hash.clone());
         }
+        let local_name = self.identity.device_name.clone();
+        self.record_clipboard_vault(text, local_name, payload.otp_code.is_some())
+            .await;
         self.broadcast_to_trusted(WeaveMessage::ClipboardSync(payload))
             .await;
         Ok(())
@@ -1895,7 +2101,7 @@ impl WeaveCore {
         self.universal_control.status_json().await
     }
 
-    /// Single-call combined snapshot for KDE Plasma 6 & status panels (replaces 4 separate D-Bus calls!).
+    /// Single-call combined snapshot for KDE Plasma 6, GNOME & Weave Desktop App.
     pub async fn status_snapshot_json(&self) -> String {
         let devices = self.list_devices().await;
         let audio: serde_json::Value =
@@ -1904,11 +2110,14 @@ impl WeaveCore {
             serde_json::from_str(&self.camera_status_json().await).unwrap_or_default();
         let deskflow: serde_json::Value =
             serde_json::from_str(&self.deskflow_status_json().await).unwrap_or_default();
+        let clipboard: Vec<ClipboardVaultEntry> =
+            self.clipboard_vault.read().await.iter().cloned().collect();
         serde_json::json!({
             "devices": devices,
             "audio": audio,
             "camera": camera,
             "deskflow": deskflow,
+            "clipboard": clipboard,
         })
         .to_string()
     }
@@ -1983,7 +2192,7 @@ impl WeaveCore {
         updater::apply_linux_update(&repo).await
     }
 
-    // === Phase 3: Continuity Camera ===
+    // === Phase 3: Continuity Camera (Dual Named Virtual Cameras + On-Demand Auto-Start/Stop) ===
     pub async fn control_camera(
         self: &Arc<Self>,
         device_id: &str,
@@ -1992,28 +2201,91 @@ impl WeaveCore {
         torch: Option<bool>,
         include_mic: bool,
     ) -> Result<()> {
-        let peer_name = self
+        let (peer_name, kind_str) = self
             .peers
             .read()
             .await
             .get(device_id)
-            .map(|p| p.info.device_name.clone())
-            .unwrap_or_else(|| "Phone".into());
-
-        if action == "start" {
-            self.camera.start(&peer_name, include_mic).await?;
-            *self.camera_peer.write().await = Some((
-                device_id.to_string(),
-                peer_name.clone(),
-                "receiving".into(),
-            ));
-        } else if action == "stop" {
-            self.camera.stop().await;
-            self.webcam_sender.stop().await;
-            *self.camera_peer.write().await = None;
-        }
+            .map(|p| (p.info.device_name.clone(), format!("{:?}", p.info.kind)))
+            .unwrap_or_else(|| ("Phone".into(), "Phone".into()));
+        let slot = CameraSlot::from_device_kind(&kind_str);
 
         self.ensure_connected(device_id).await?;
+
+        if action == "start" {
+            // Arm the peer's dedicated V4L2 slot (/dev/video10 for Phone, /dev/video11 for Desktop).
+            // Only turn on the remote hardware camera IMMEDIATELY if Google Meet / Chrome / OBS
+            // already has that virtual camera open — otherwise stay in silent 0% CPU standby!
+            let (_path, consumer_open, replaced_peer) = self
+                .camera
+                .arm_slot(
+                    slot,
+                    device_id,
+                    &peer_name,
+                    include_mic,
+                    self.camera_demand_tx.clone(),
+                )
+                .await?;
+            if let Some(old_pid) = replaced_peer {
+                let _ = self
+                    .send_to_peer(
+                        &old_pid,
+                        WeaveMessage::CameraControl {
+                            action: "stop".into(),
+                            lens: None,
+                            torch: Some(false),
+                            include_mic: Some(false),
+                        },
+                    )
+                    .await;
+            }
+            if consumer_open {
+                self.camera.set_slot_streaming(slot, device_id, true).await;
+                *self.camera_peer.write().await = Some((
+                    device_id.to_string(),
+                    peer_name.clone(),
+                    "receiving".into(),
+                ));
+                return self
+                    .send_to_peer(
+                        device_id,
+                        WeaveMessage::CameraControl {
+                            action: "start".into(),
+                            lens,
+                            torch,
+                            include_mic: Some(include_mic),
+                        },
+                    )
+                    .await;
+            }
+            // Standby armed! Remote hardware camera LED stays OFF until Google Meet / OBS opens it.
+            let _ = self.events.send(DaemonEvent::CameraStatusChanged {
+                from_device_id: device_id.to_string(),
+                from_device_name: peer_name,
+                active: false,
+                lens: slot.label().into(),
+                torch: false,
+            });
+            return Ok(());
+        } else if action == "stop" {
+            self.camera.set_slot_streaming(slot, device_id, false).await;
+            self.webcam_sender.stop().await;
+            if !self.camera.is_active().await {
+                *self.camera_peer.write().await = None;
+            }
+            return self
+                .send_to_peer(
+                    device_id,
+                    WeaveMessage::CameraControl {
+                        action: "stop".into(),
+                        lens,
+                        torch: Some(false),
+                        include_mic: Some(false),
+                    },
+                )
+                .await;
+        }
+
         self.send_to_peer(
             device_id,
             WeaveMessage::CameraControl {
@@ -2029,54 +2301,65 @@ impl WeaveCore {
     pub async fn stop_all_camera(&self) {
         self.camera.stop().await;
         self.webcam_sender.stop().await;
-        let prev = self.camera_peer.write().await.take();
-        if let Some((peer_id, peer_name, _)) = prev {
-            let _ = self
-                .send_to_peer(
-                    &peer_id,
-                    WeaveMessage::CameraControl {
-                        action: "stop".into(),
-                        lens: None,
-                        torch: Some(false),
-                        include_mic: Some(false),
-                    },
-                )
-                .await;
-            let _ = self.events.send(DaemonEvent::CameraStatusChanged {
-                from_device_id: peer_id,
-                from_device_name: peer_name,
-                active: false,
-                lens: String::new(),
-                torch: false,
-            });
-        } else {
-            self.broadcast_to_trusted(WeaveMessage::CameraControl {
-                action: "stop".into(),
-                lens: None,
-                torch: Some(false),
-                include_mic: Some(false),
-            })
-            .await;
-        }
+        *self.camera_peer.write().await = None;
+        self.broadcast_to_trusted(WeaveMessage::CameraControl {
+            action: "stop".into(),
+            lens: None,
+            torch: Some(false),
+            include_mic: Some(false),
+        })
+        .await;
+        let _ = self.events.send(DaemonEvent::CameraStatusChanged {
+            from_device_id: String::new(),
+            from_device_name: String::new(),
+            active: false,
+            lens: String::new(),
+            torch: false,
+        });
     }
 
     pub async fn camera_status_json(&self) -> String {
-        let active_rx = self.camera.is_active().await;
+        let active_rx = self.camera.active_streaming_info().await;
         let active_tx = self.webcam_sender.is_active().await;
-        let info = self.camera_peer.read().await;
-        if active_rx || active_tx {
-            let (peer_id, peer_name, direction) = info.clone().unwrap_or_else(|| {
-                (
-                    String::new(),
-                    "Device".into(),
-                    if active_tx { "sending" } else { "receiving" }.into(),
-                )
-            });
+        let slots: Vec<serde_json::Value> = self
+            .camera
+            .slots_summary()
+            .await
+            .into_iter()
+            .map(|(label, peer_name, device, streaming)| {
+                serde_json::json!({
+                    "label": label,
+                    "peer_name": peer_name,
+                    "device": device,
+                    "streaming": streaming,
+                })
+            })
+            .collect();
+
+        if let Some((peer_id, peer_name, device)) = active_rx {
             serde_json::json!({
                 "active": true,
                 "peer_id": peer_id,
                 "peer_name": peer_name,
-                "direction": direction,
+                "direction": "receiving",
+                "device": device,
+                "slots": slots,
+            })
+            .to_string()
+        } else if active_tx {
+            let (peer_id, peer_name, _) = self
+                .camera_peer
+                .read()
+                .await
+                .clone()
+                .unwrap_or_else(|| (String::new(), "Peer".into(), "sending".into()));
+            serde_json::json!({
+                "active": true,
+                "peer_id": peer_id,
+                "peer_name": peer_name,
+                "direction": "sending",
+                "device": "/dev/video0",
+                "slots": slots,
             })
             .to_string()
         } else {
@@ -2085,6 +2368,8 @@ impl WeaveCore {
                 "peer_id": "",
                 "peer_name": "",
                 "direction": "",
+                "device": "",
+                "slots": slots,
             })
             .to_string()
         }

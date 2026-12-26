@@ -1,8 +1,8 @@
 [Desktop Entry]
 Name=Weave
-Comment=Seamless GNOME & Phone Continuity Settings
+Comment=Seamless Linux & Phone Continuity Ecosystem
 Exec=weave-settings
-Icon=network-wireless-signal-excellent-symbolic
+Icon=org.weave
 Terminal=false
 Type=Application
 Categories=Settings;System;Network;GTK;

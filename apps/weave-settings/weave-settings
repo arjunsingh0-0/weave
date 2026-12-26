@@ -24,6 +24,7 @@ const IFACE_XML = `
     <method name="AcceptPair"><arg type="s" direction="in"/><arg type="b" direction="out"/></method>
     <method name="RejectPair"><arg type="s" direction="in"/><arg type="b" direction="out"/></method>
     <method name="Unpair"><arg type="s" direction="in"/><arg type="b" direction="out"/></method>
+    <method name="PushClipboard"><arg type="s" direction="in"/><arg type="b" direction="out"/></method>
     <method name="RingDevice"><arg type="s" direction="in"/><arg type="b" direction="out"/></method>
     <method name="ControlCamera">
       <arg type="s" direction="in"/>
@@ -47,6 +48,12 @@ const IFACE_XML = `
     <method name="CheckForUpdates"><arg type="s" direction="in"/><arg type="s" direction="out"/></method>
     <method name="ApplyUpdate"><arg type="s" direction="in"/><arg type="s" direction="out"/></method>
     <signal name="DevicesChanged"/>
+    <signal name="ClipboardReceived">
+      <arg type="s" name="from_device_id"/>
+      <arg type="s" name="from_device_name"/>
+      <arg type="s" name="text"/>
+      <arg type="s" name="otp_code"/>
+    </signal>
     <signal name="CameraStatusChanged">
       <arg type="s" name="from_device_id"/>
       <arg type="s" name="from_device_name"/>
@@ -66,10 +73,11 @@ const IFACE_XML = `
 const WeaveProxy = Gio.DBusProxy.makeProxyWrapper(IFACE_XML);
 
 // ---------------------------------------------------------------------------
-// Custom Vector SVG Icon Library (Zero missing icons across KDE & GNOME!)
+// Custom Vector SVG Icon Library (Canonical Tri-Mesh Knot + Crisp Line Icons)
 // ---------------------------------------------------------------------------
 const SVG_PATHS = {
-    weave: `<circle cx="8.5" cy="12" r="5"/><circle cx="15.5" cy="12" r="5"/>`,
+    // Canonical Logo C: Tri-Mesh Knot (Laptop + Desktop + Phone woven as one)
+    weave: `<circle cx="12" cy="8.2" r="4.3"/><circle cx="8.4" cy="14.4" r="4.3" stroke-opacity="0.82"/><circle cx="15.6" cy="14.4" r="4.3" stroke-opacity="0.58"/>`,
     laptop: `<rect x="3" y="4" width="18" height="12" rx="2"/><line x1="2" y1="20" x2="22" y2="20"/>`,
     desktop: `<rect x="2" y="3" width="20" height="14" rx="2.5"/><path d="M8 21h8M12 17v4"/>`,
     phone: `<rect x="6" y="2" width="12" height="20" rx="2.5"/><line x1="12" y1="18" x2="12.01" y2="18"/>`,
@@ -88,8 +96,8 @@ const SVG_PATHS = {
     stop: `<rect x="5" y="5" width="14" height="14" rx="2.5"/>`,
     check: `<polyline points="20 6 9 17 4 12"/>`,
     plus: `<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>`,
-    wifi: `<path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/>`,
     download: `<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>`,
+    copy: `<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>`,
     arrowUp: `<line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/>`,
     arrowDown: `<line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/>`,
     arrowLeft: `<line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/>`,
@@ -99,7 +107,7 @@ const SVG_PATHS = {
 const _iconCache = new Map();
 const _encoder = new TextEncoder();
 
-function svgIcon(name, size = 18, color = '#f3f5f8', strokeWidth = 1.9) {
+function svgIcon(name, size = 18, color = '#F4F4F6', strokeWidth = 1.9) {
     const key = `${name}:${size}:${color}:${strokeWidth}`;
     let tex = _iconCache.get(key);
     if (!tex) {
@@ -121,17 +129,17 @@ function svgIcon(name, size = 18, color = '#f3f5f8', strokeWidth = 1.9) {
 }
 
 // ---------------------------------------------------------------------------
-// Modern Glassmorphic Dark Design System (Matching Mockup Aesthetic)
+// Titanium & Mint — Apple Hardware Minimalist Pro Design System
 // ---------------------------------------------------------------------------
 const APP_CSS = `
 window.weave-window {
-    background-color: #0b0e16;
-    color: #f3f5f8;
+    background-color: #131315;
+    color: #F4F4F6;
 }
 
 /* Sidebar Surface */
 .weave-sidebar {
-    background-color: #101420;
+    background-color: #18181B;
     border-right: 1px solid rgba(255, 255, 255, 0.08);
 }
 
@@ -139,31 +147,33 @@ window.weave-window {
     background-color: transparent;
     box-shadow: none;
     border-bottom: none;
+    min-height: 12px;
+    padding: 0;
 }
 
 .weave-brand-badge {
-    background-image: linear-gradient(145deg, #3b82f6, #6366f1);
-    border-radius: 12px;
-    min-width: 38px;
-    min-height: 38px;
-    box-shadow: 0 6px 18px rgba(59, 130, 246, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+    background-image: linear-gradient(155deg, #2DD4BF 0%, #0D9488 100%);
+    border-radius: 11px;
+    min-width: 36px;
+    min-height: 36px;
+    box-shadow: 0 6px 16px rgba(20, 184, 166, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.28);
 }
 
 .weave-brand-title {
-    font-size: 16px;
+    font-size: 15.5px;
     font-weight: 700;
-    color: #f8fafc;
+    color: #FAFAFA;
 }
 
 .weave-brand-sub {
     font-size: 11.5px;
-    color: #4ade80;
+    color: #30D158;
     font-weight: 500;
 }
 
 .weave-brand-sub-idle {
     font-size: 11.5px;
-    color: #94a3b8;
+    color: #8E8E98;
     font-weight: 500;
 }
 
@@ -173,28 +183,28 @@ window.weave-window {
 }
 
 .weave-nav-list row {
-    border-radius: 12px;
+    border-radius: 10px;
     padding: 9px 12px;
     margin-top: 2px;
     margin-bottom: 2px;
-    color: #9aa3b5;
+    color: #A1A1AA;
     background-color: transparent;
     transition: background-color 140ms ease, color 140ms ease;
 }
 
 .weave-nav-list row:hover {
-    background-color: rgba(255, 255, 255, 0.06);
-    color: #f3f5f8;
+    background-color: rgba(255, 255, 255, 0.055);
+    color: #FAFAFA;
 }
 
 .weave-nav-list row:selected {
-    background-color: rgba(59, 130, 246, 0.20);
-    color: #ffffff;
-    box-shadow: inset 0 0 0 1px rgba(59, 130, 246, 0.42);
+    background-color: rgba(20, 184, 166, 0.18);
+    color: #FFFFFF;
+    box-shadow: inset 0 0 0 1px rgba(45, 212, 191, 0.42);
 }
 
 .weave-nav-label {
-    font-size: 13.5px;
+    font-size: 13px;
     font-weight: 600;
 }
 
@@ -204,246 +214,246 @@ window.weave-window {
     padding: 2px 8px;
     border-radius: 999px;
     background-color: rgba(255, 255, 255, 0.08);
-    color: #cbd5e1;
+    color: #D4D4D8;
 }
 
 .weave-nav-badge-live {
-    font-size: 10.5px;
+    font-size: 10px;
     font-weight: 700;
     padding: 2px 8px;
     border-radius: 999px;
-    background-color: rgba(34, 197, 94, 0.18);
-    color: #4ade80;
-    border: 1px solid rgba(34, 197, 94, 0.35);
+    background-color: rgba(48, 209, 88, 0.16);
+    color: #30D158;
+    border: 1px solid rgba(48, 209, 88, 0.34);
 }
 
 .weave-sidebar-footer {
-    padding: 12px 14px;
+    padding: 12px 16px;
     border-top: 1px solid rgba(255, 255, 255, 0.07);
 }
 
 /* Main Content Area */
 .weave-content-pane {
-    background-color: #0b0e16;
+    background-color: #131315;
 }
 
 .weave-content-header {
-    background-color: rgba(15, 19, 30, 0.92);
+    background-color: #18181B;
     border-bottom: 1px solid rgba(255, 255, 255, 0.08);
     box-shadow: none;
-    padding-top: 4px;
-    padding-bottom: 4px;
+    padding-top: 2px;
+    padding-bottom: 2px;
 }
 
 .weave-page-title {
-    font-size: 17px;
+    font-size: 15.5px;
     font-weight: 700;
-    color: #f8fafc;
+    color: #FAFAFA;
 }
 
 .weave-section-kicker {
     font-size: 11px;
     font-weight: 700;
     letter-spacing: 0.9px;
-    color: #7c89a3;
+    color: #71717A;
 }
 
 .weave-muted {
     font-size: 12.5px;
-    color: #94a3b8;
+    color: #A1A1AA;
 }
 
 .weave-subtle {
     font-size: 11.5px;
-    color: #64748b;
+    color: #71717A;
 }
 
-/* Glass Cards */
+/* Titanium Elevated Cards */
 .weave-card {
-    background-color: #141926;
-    border: 1px solid rgba(255, 255, 255, 0.09);
-    border-radius: 18px;
-    padding: 18px;
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 10px 26px rgba(0, 0, 0, 0.28);
+    background-color: #1E1E22;
+    border: 1px solid rgba(255, 255, 255, 0.085);
+    border-radius: 16px;
+    padding: 16px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 8px 20px rgba(0, 0, 0, 0.24);
 }
 
 .weave-card-self {
-    background-image: linear-gradient(155deg, rgba(59, 130, 246, 0.14) 0%, #141926 55%);
-    border: 1.5px solid rgba(59, 130, 246, 0.58);
-    border-radius: 18px;
-    padding: 18px;
-    box-shadow: inset 0 1px 0 rgba(147, 197, 253, 0.22), 0 12px 28px rgba(37, 99, 235, 0.14);
+    background-image: linear-gradient(160deg, rgba(20, 184, 166, 0.12) 0%, #1E1E22 52%);
+    border: 1.5px solid rgba(45, 212, 191, 0.50);
+    border-radius: 16px;
+    padding: 16px;
+    box-shadow: inset 0 1px 0 rgba(45, 212, 191, 0.18), 0 10px 24px rgba(0, 0, 0, 0.28);
 }
 
 .weave-card-connected {
-    background-image: linear-gradient(160deg, rgba(34, 197, 94, 0.07) 0%, #141926 50%);
-    border: 1px solid rgba(255, 255, 255, 0.11);
-    border-radius: 18px;
-    padding: 18px;
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 10px 26px rgba(0, 0, 0, 0.28);
+    background-color: #1E1E22;
+    border: 1px solid rgba(255, 255, 255, 0.105);
+    border-radius: 16px;
+    padding: 16px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 8px 20px rgba(0, 0, 0, 0.24);
 }
 
 .weave-card-title {
-    font-size: 15.5px;
+    font-size: 15px;
     font-weight: 700;
-    color: #f8fafc;
+    color: #FAFAFA;
 }
 
 .weave-card-sub {
     font-size: 12.5px;
-    color: #94a3b8;
+    color: #A1A1AA;
 }
 
-/* Icon Tiles */
+/* Fixed Flush-Left Icon Tiles (NEVER stretched!) */
 .weave-icon-tile {
-    background-color: rgba(255, 255, 255, 0.07);
-    border: 1px solid rgba(255, 255, 255, 0.09);
-    border-radius: 13px;
-    min-width: 40px;
-    min-height: 40px;
+    background-color: rgba(255, 255, 255, 0.065);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 11px;
+    min-width: 38px;
+    min-height: 38px;
 }
 
-.weave-icon-tile-blue {
-    background-color: rgba(59, 130, 246, 0.18);
-    border: 1px solid rgba(59, 130, 246, 0.35);
-    border-radius: 13px;
-    min-width: 40px;
-    min-height: 40px;
+.weave-icon-tile-mint {
+    background-color: rgba(20, 184, 166, 0.16);
+    border: 1px solid rgba(45, 212, 191, 0.34);
+    border-radius: 11px;
+    min-width: 38px;
+    min-height: 38px;
 }
 
 .weave-icon-tile-green {
-    background-color: rgba(34, 197, 94, 0.15);
-    border: 1px solid rgba(34, 197, 94, 0.30);
-    border-radius: 13px;
-    min-width: 40px;
-    min-height: 40px;
+    background-color: rgba(48, 209, 88, 0.14);
+    border: 1px solid rgba(48, 209, 88, 0.30);
+    border-radius: 11px;
+    min-width: 38px;
+    min-height: 38px;
 }
 
 .weave-icon-tile-amber {
     background-color: rgba(245, 158, 11, 0.16);
     border: 1px solid rgba(245, 158, 11, 0.32);
-    border-radius: 13px;
-    min-width: 40px;
-    min-height: 40px;
+    border-radius: 11px;
+    min-width: 38px;
+    min-height: 38px;
 }
 
 /* Status Pills */
-.weave-pill-blue {
-    background-color: rgba(59, 130, 246, 0.18);
-    color: #60a5fa;
-    border: 1px solid rgba(59, 130, 246, 0.32);
+.weave-pill-mint {
+    background-color: rgba(20, 184, 166, 0.16);
+    color: #2DD4BF;
+    border: 1px solid rgba(45, 212, 191, 0.32);
     border-radius: 999px;
     padding: 3px 10px;
-    font-size: 11.5px;
+    font-size: 11px;
     font-weight: 600;
 }
 
 .weave-pill-green {
-    background-color: rgba(34, 197, 94, 0.15);
-    color: #4ade80;
-    border: 1px solid rgba(34, 197, 94, 0.32);
+    background-color: rgba(48, 209, 88, 0.14);
+    color: #30D158;
+    border: 1px solid rgba(48, 209, 88, 0.30);
     border-radius: 999px;
     padding: 3px 10px;
-    font-size: 11.5px;
+    font-size: 11px;
     font-weight: 600;
 }
 
 .weave-pill-amber {
-    background-color: rgba(245, 158, 11, 0.16);
-    color: #fbbf24;
-    border: 1px solid rgba(245, 158, 11, 0.34);
+    background-color: rgba(245, 158, 11, 0.15);
+    color: #FBBF24;
+    border: 1px solid rgba(245, 158, 11, 0.32);
     border-radius: 999px;
     padding: 3px 10px;
-    font-size: 11.5px;
+    font-size: 11px;
     font-weight: 600;
 }
 
 .weave-pill-muted {
     background-color: rgba(255, 255, 255, 0.06);
-    color: #94a3b8;
-    border: 1px solid rgba(255, 255, 255, 0.09);
+    color: #A1A1AA;
+    border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 999px;
     padding: 3px 10px;
-    font-size: 11.5px;
+    font-size: 11px;
     font-weight: 600;
 }
 
 /* Live Session Banners */
-.weave-live-banner-green {
-    background-image: linear-gradient(90deg, rgba(22, 163, 74, 0.22), rgba(20, 25, 38, 0.96));
-    border: 1px solid rgba(34, 197, 94, 0.42);
-    border-radius: 16px;
-    padding: 14px 16px;
+.weave-live-banner-mint {
+    background-image: linear-gradient(90deg, rgba(20, 184, 166, 0.20), #1E1E22 65%);
+    border: 1px solid rgba(45, 212, 191, 0.42);
+    border-radius: 15px;
+    padding: 13px 16px;
 }
 
-.weave-live-banner-blue {
-    background-image: linear-gradient(90deg, rgba(37, 99, 235, 0.24), rgba(20, 25, 38, 0.96));
-    border: 1px solid rgba(59, 130, 246, 0.45);
-    border-radius: 16px;
-    padding: 14px 16px;
+.weave-live-banner-green {
+    background-image: linear-gradient(90deg, rgba(48, 209, 88, 0.18), #1E1E22 65%);
+    border: 1px solid rgba(48, 209, 88, 0.38);
+    border-radius: 15px;
+    padding: 13px 16px;
 }
 
 .weave-live-banner-amber {
-    background-image: linear-gradient(90deg, rgba(217, 119, 6, 0.24), rgba(20, 25, 38, 0.96));
-    border: 1px solid rgba(245, 158, 11, 0.45);
-    border-radius: 16px;
-    padding: 14px 16px;
+    background-image: linear-gradient(90deg, rgba(245, 158, 11, 0.20), #1E1E22 65%);
+    border: 1px solid rgba(245, 158, 11, 0.40);
+    border-radius: 15px;
+    padding: 13px 16px;
 }
 
 /* Buttons */
 button.weave-action-btn {
-    background-color: rgba(255, 255, 255, 0.07);
-    color: #e2e8f0;
-    border: 1px solid rgba(255, 255, 255, 0.10);
-    border-radius: 11px;
+    background-color: #27272B;
+    color: #E4E4E7;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 10px;
     padding: 7px 12px;
-    font-size: 12.5px;
+    font-size: 12px;
     font-weight: 600;
     box-shadow: none;
     transition: background-color 140ms ease, border-color 140ms ease;
 }
 
 button.weave-action-btn:hover {
-    background-color: rgba(255, 255, 255, 0.13);
-    border-color: rgba(255, 255, 255, 0.20);
-    color: #ffffff;
+    background-color: #323238;
+    border-color: rgba(45, 212, 191, 0.40);
+    color: #FFFFFF;
 }
 
 button.weave-primary-btn {
-    background-color: #3b82f6;
-    color: #ffffff;
-    border: 1px solid rgba(147, 197, 253, 0.35);
-    border-radius: 11px;
+    background-color: #14B8A6;
+    color: #061A18;
+    border: 1px solid rgba(94, 234, 212, 0.40);
+    border-radius: 10px;
     padding: 8px 16px;
-    font-size: 13px;
-    font-weight: 600;
-    box-shadow: 0 4px 14px rgba(59, 130, 246, 0.30);
+    font-size: 12.5px;
+    font-weight: 700;
+    box-shadow: 0 4px 14px rgba(20, 184, 166, 0.26);
 }
 
 button.weave-primary-btn:hover {
-    background-color: #2563eb;
+    background-color: #2DD4BF;
 }
 
 button.weave-stop-btn {
-    background-color: rgba(239, 68, 68, 0.16);
-    color: #fca5a5;
-    border: 1px solid rgba(239, 68, 68, 0.38);
-    border-radius: 11px;
+    background-color: rgba(255, 69, 58, 0.16);
+    color: #FF6961;
+    border: 1px solid rgba(255, 69, 58, 0.38);
+    border-radius: 10px;
     padding: 7px 14px;
-    font-size: 12.5px;
+    font-size: 12px;
     font-weight: 600;
     box-shadow: none;
 }
 
 button.weave-stop-btn:hover {
-    background-color: rgba(239, 68, 68, 0.28);
-    color: #ffffff;
+    background-color: rgba(255, 69, 58, 0.28);
+    color: #FFFFFF;
 }
 
 button.weave-ghost-icon {
     background-color: transparent;
     border: 1px solid transparent;
-    border-radius: 10px;
+    border-radius: 9px;
     padding: 6px;
     min-width: 30px;
     min-height: 30px;
@@ -452,118 +462,120 @@ button.weave-ghost-icon {
 
 button.weave-ghost-icon:hover {
     background-color: rgba(255, 255, 255, 0.08);
-    border-color: rgba(255, 255, 255, 0.10);
+    border-color: rgba(255, 255, 255, 0.08);
 }
 
 /* Segmented Mode Selector */
 .weave-segment-wrap {
-    background-color: #0d111c;
+    background-color: #131315;
     border: 1px solid rgba(255, 255, 255, 0.08);
-    border-radius: 14px;
-    padding: 5px;
+    border-radius: 13px;
+    padding: 4px;
 }
 
 button.weave-segment-btn {
     background-color: transparent;
-    color: #94a3b8;
+    color: #A1A1AA;
     border: 1px solid transparent;
-    border-radius: 10px;
-    padding: 10px 14px;
+    border-radius: 9px;
+    padding: 9px 12px;
     box-shadow: none;
 }
 
 button.weave-segment-btn:hover {
     background-color: rgba(255, 255, 255, 0.05);
-    color: #f3f5f8;
+    color: #FAFAFA;
 }
 
 button.weave-segment-btn.active-seg {
-    background-color: rgba(59, 130, 246, 0.22);
-    color: #ffffff;
-    border: 1px solid rgba(59, 130, 246, 0.50);
-    box-shadow: 0 4px 14px rgba(37, 99, 235, 0.18);
+    background-color: rgba(20, 184, 166, 0.20);
+    color: #FFFFFF;
+    border: 1px solid rgba(45, 212, 191, 0.48);
 }
 
 /* Deskflow Monitor Arrangement Stage */
 .weave-desk-stage {
-    background-image: linear-gradient(160deg, #0d1220 0%, #111827 55%, #0c101b 100%);
-    border: 1px solid rgba(255, 255, 255, 0.09);
-    border-radius: 20px;
-    padding: 24px;
+    background-color: #18181B;
+    border: 1px solid rgba(255, 255, 255, 0.085);
+    border-radius: 18px;
+    padding: 22px;
 }
 
 button.weave-monitor-slot {
-    background-color: rgba(255, 255, 255, 0.035);
-    border: 1.5px dashed rgba(148, 163, 184, 0.28);
-    border-radius: 14px;
+    background-color: rgba(255, 255, 255, 0.03);
+    border: 1.5px dashed rgba(161, 161, 170, 0.28);
+    border-radius: 13px;
     padding: 12px 14px;
-    color: #94a3b8;
-    min-width: 175px;
-    min-height: 78px;
+    color: #A1A1AA;
+    min-width: 168px;
+    min-height: 74px;
     box-shadow: none;
 }
 
 button.weave-monitor-slot:hover {
-    background-color: rgba(59, 130, 246, 0.10);
-    border-color: rgba(96, 165, 250, 0.55);
-    color: #e2e8f0;
+    background-color: rgba(20, 184, 166, 0.10);
+    border-color: rgba(45, 212, 191, 0.52);
+    color: #FAFAFA;
 }
 
 button.weave-monitor-slot.selected-monitor {
-    background-image: linear-gradient(155deg, rgba(59, 130, 246, 0.30), rgba(37, 99, 235, 0.16));
-    border: 2px solid #3b82f6;
-    color: #ffffff;
-    box-shadow: 0 8px 24px rgba(59, 130, 246, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+    background-image: linear-gradient(155deg, rgba(20, 184, 166, 0.28), rgba(13, 148, 136, 0.14));
+    border: 2px solid #2DD4BF;
+    color: #FFFFFF;
+    box-shadow: 0 8px 22px rgba(20, 184, 166, 0.22);
 }
 
 .weave-monitor-center {
-    background-image: linear-gradient(155deg, #1e2639, #151b2b);
-    border: 1.5px solid rgba(255, 255, 255, 0.20);
-    border-radius: 14px;
+    background-color: #27272B;
+    border: 1.5px solid rgba(255, 255, 255, 0.18);
+    border-radius: 13px;
     padding: 12px 14px;
-    min-width: 175px;
-    min-height: 78px;
-    box-shadow: 0 10px 24px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+    min-width: 168px;
+    min-height: 74px;
 }
 
 .weave-keycap {
-    background-color: #0d111c;
+    background-color: #131315;
     border: 1px solid rgba(255, 255, 255, 0.16);
     border-bottom-width: 2px;
-    border-radius: 8px;
+    border-radius: 7px;
     padding: 4px 10px;
     font-family: monospace;
-    font-size: 12px;
+    font-size: 11.5px;
     font-weight: 700;
-    color: #e2e8f0;
+    color: #E4E4E7;
 }
 
-/* Camera Studio Dark Card */
 .weave-cam-studio {
-    background-image: linear-gradient(150deg, rgba(59, 130, 246, 0.18) 0%, #111625 52%, #0d111d 100%);
-    border: 1px solid rgba(99, 102, 241, 0.32);
-    border-radius: 18px;
-    padding: 20px;
+    background-image: linear-gradient(155deg, rgba(20, 184, 166, 0.10) 0%, #1E1E22 50%);
+    border: 1px solid rgba(255, 255, 255, 0.095);
+    border-radius: 16px;
+    padding: 18px;
 }
 
-/* SAS Verification Box */
 .weave-sas-box {
-    background-color: #0c101b;
+    background-color: #131315;
     border: 1px solid rgba(245, 158, 11, 0.40);
-    border-radius: 12px;
-    padding: 10px 14px;
+    border-radius: 11px;
+    padding: 9px 14px;
     font-family: monospace;
-    font-size: 18px;
+    font-size: 17px;
     font-weight: 700;
     letter-spacing: 3px;
-    color: #fbbf24;
+    color: #FBBF24;
 }
 
-/* AdwPreferencesGroup Polish inside Continuity / Network tabs */
+.weave-clip-row {
+    background-color: #1E1E22;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 13px;
+    padding: 12px 14px;
+}
+
 preferencesgroup list.boxed-list {
-    background-color: #141926;
-    border: 1px solid rgba(255, 255, 255, 0.09);
-    border-radius: 16px;
+    background-color: #1E1E22;
+    border: 1px solid rgba(255, 255, 255, 0.085);
+    border-radius: 15px;
 }
 
 preferencesgroup list.boxed-list > row {
@@ -581,19 +593,23 @@ flowboxchild {
 `;
 
 // ---------------------------------------------------------------------------
-// Helper Builders
+// Fixed Flush-Left Helper Builders (Zero accidental hexpand!)
 // ---------------------------------------------------------------------------
-function makeIconTile(iconName, color, tileClass = 'weave-icon-tile', size = 20) {
+function makeIconTile(iconName, color, tileClass = 'weave-icon-tile', size = 19) {
     const box = new Gtk.Box({
-        halign: Gtk.Align.CENTER,
+        halign: Gtk.Align.START,
         valign: Gtk.Align.CENTER,
+        hexpand: false,
+        vexpand: false,
+        width_request: 38,
+        height_request: 38,
         css_classes: [tileClass],
     });
     const img = svgIcon(iconName, size, color);
     img.set_halign(Gtk.Align.CENTER);
     img.set_valign(Gtk.Align.CENTER);
-    img.set_hexpand(true);
-    img.set_vexpand(true);
+    img.set_margin_start(9);
+    img.set_margin_end(9);
     box.append(img);
     return box;
 }
@@ -603,13 +619,14 @@ function makePill(text, cssClass = 'weave-pill-muted') {
         label: text,
         css_classes: [cssClass],
         valign: Gtk.Align.CENTER,
+        hexpand: false,
         ellipsize: Pango.EllipsizeMode.END,
     });
 }
 
-function makeActionButton(iconName, labelText, onClick, styleClass = 'weave-action-btn', iconColor = '#cbd5e1') {
-    const btn = new Gtk.Button({css_classes: [styleClass], valign: Gtk.Align.CENTER});
-    const inner = new Gtk.Box({spacing: 7, halign: Gtk.Align.CENTER, valign: Gtk.Align.CENTER});
+function makeActionButton(iconName, labelText, onClick, styleClass = 'weave-action-btn', iconColor = '#D4D4D8') {
+    const btn = new Gtk.Button({css_classes: [styleClass], valign: Gtk.Align.CENTER, hexpand: false});
+    const inner = new Gtk.Box({spacing: 6, halign: Gtk.Align.CENTER, valign: Gtk.Align.CENTER});
     if (iconName)
         inner.append(svgIcon(iconName, 14, iconColor, 2.0));
     inner.append(new Gtk.Label({label: labelText}));
@@ -659,8 +676,9 @@ class WeaveSettingsApp {
         this._settings = null;
         this._localDevice = null;
         this._devices = [];
+        this._clipboardVault = [];
         this._audioStatus = {active: false, volume_percent: 100, mode: 'exclusive'};
-        this._cameraStatus = {active: false};
+        this._cameraStatus = {active: false, slots: []};
         this._deskflowStatus = {active: false, role: 'off'};
 
         this._switches = {};
@@ -696,11 +714,10 @@ class WeaveSettingsApp {
         this._installCss();
         this._toastOverlay = new Adw.ToastOverlay();
 
-        // Split view: Left Sidebar + Main Content Stack
         this._splitView = new Adw.NavigationSplitView({
-            min_sidebar_width: 235,
-            max_sidebar_width: 265,
-            sidebar_width_fraction: 0.25,
+            min_sidebar_width: 228,
+            max_sidebar_width: 256,
+            sidebar_width_fraction: 0.24,
         });
 
         const sidebarPage = new Adw.NavigationPage({
@@ -716,26 +733,25 @@ class WeaveSettingsApp {
 
         this._splitView.set_sidebar(sidebarPage);
         this._splitView.set_content(contentPage);
-
         this._toastOverlay.set_child(this._splitView);
 
         this._window = new Adw.ApplicationWindow({
             application: this._app,
             title: 'Weave',
-            default_width: 1040,
-            default_height: 760,
+            icon_name: 'org.weave',
+            default_width: 1020,
+            default_height: 740,
             content: this._toastOverlay,
             css_classes: ['weave-window'],
         });
 
-        // Select initial nav item
         this._navList.select_row(this._navRows[0]);
         this._initDbus();
         this._window.present();
     }
 
     // -----------------------------------------------------------------------
-    // Sidebar
+    // Compact Apple-Style Sidebar (Zero wasted top gap!)
     // -----------------------------------------------------------------------
     _buildSidebar() {
         const root = new Gtk.Box({
@@ -743,32 +759,34 @@ class WeaveSettingsApp {
             css_classes: ['weave-sidebar'],
         });
 
-        const header = new Adw.HeaderBar({show_end_title_buttons: false, show_title: false});
-        root.append(header);
-
-        // Brand Identity Block
+        // Brand Identity Block right at the top (tight, crisp alignment)
         const brandRow = new Gtk.Box({
-            spacing: 12,
-            margin_start: 16,
-            margin_end: 16,
-            margin_top: 4,
-            margin_bottom: 16,
+            spacing: 11,
+            margin_start: 14,
+            margin_end: 14,
+            margin_top: 14,
+            margin_bottom: 12,
             valign: Gtk.Align.CENTER,
         });
         const badge = new Gtk.Box({
             css_classes: ['weave-brand-badge'],
-            halign: Gtk.Align.CENTER,
+            width_request: 36,
+            height_request: 36,
+            hexpand: false,
+            vexpand: false,
+            halign: Gtk.Align.START,
             valign: Gtk.Align.CENTER,
         });
-        const logoImg = svgIcon('weave', 20, '#ffffff', 2.2);
-        logoImg.set_hexpand(true);
-        logoImg.set_vexpand(true);
+        const logoImg = svgIcon('weave', 21, '#FFFFFF', 2.2);
+        logoImg.set_margin_start(7);
+        logoImg.set_margin_end(7);
         badge.append(logoImg);
 
         const brandText = new Gtk.Box({
             orientation: Gtk.Orientation.VERTICAL,
             spacing: 1,
             valign: Gtk.Align.CENTER,
+            hexpand: true,
         });
         brandText.append(new Gtk.Label({
             label: 'Weave',
@@ -776,7 +794,7 @@ class WeaveSettingsApp {
             css_classes: ['weave-brand-title'],
         }));
         this._sidebarMeshSub = new Gtk.Label({
-            label: 'Connecting to mesh…',
+            label: 'Connecting…',
             xalign: 0,
             css_classes: ['weave-brand-sub-idle'],
             ellipsize: Pango.EllipsizeMode.END,
@@ -786,7 +804,7 @@ class WeaveSettingsApp {
         brandRow.append(brandText);
         root.append(brandRow);
 
-        // Navigation Items
+        // Navigation List
         this._navList = new Gtk.ListBox({
             selection_mode: Gtk.SelectionMode.SINGLE,
             css_classes: ['weave-nav-list'],
@@ -797,6 +815,7 @@ class WeaveSettingsApp {
             {id: 'mesh', title: 'Mesh & Devices', icon: 'weave'},
             {id: 'deskflow', title: 'Mouse & Keyboard', icon: 'mouse'},
             {id: 'media', title: 'Audio & Camera', icon: 'audio'},
+            {id: 'clipboard', title: 'Clipboard Vault', icon: 'clipboard'},
             {id: 'continuity', title: 'Continuity', icon: 'sliders'},
             {id: 'network', title: 'Network & Updates', icon: 'cloud'},
         ];
@@ -809,15 +828,14 @@ class WeaveSettingsApp {
             row._pageId = item.id;
             row._pageTitle = item.title;
 
-            const hbox = new Gtk.Box({spacing: 11, valign: Gtk.Align.CENTER});
-            hbox.append(svgIcon(item.icon, 16, '#94a3b8', 2.0));
-            const lbl = new Gtk.Label({
+            const hbox = new Gtk.Box({spacing: 10, valign: Gtk.Align.CENTER});
+            hbox.append(svgIcon(item.icon, 16, '#A1A1AA', 2.0));
+            hbox.append(new Gtk.Label({
                 label: item.title,
                 xalign: 0,
                 hexpand: true,
                 css_classes: ['weave-nav-label'],
-            });
-            hbox.append(lbl);
+            }));
 
             const pill = new Gtk.Label({
                 label: '',
@@ -848,9 +866,9 @@ class WeaveSettingsApp {
             valign: Gtk.Align.CENTER,
             css_classes: ['weave-sidebar-footer'],
         });
-        footer.append(svgIcon('shield', 14, '#4ade80', 2.0));
+        footer.append(svgIcon('shield', 14, '#2DD4BF', 2.0));
         footer.append(new Gtk.Label({
-            label: 'E2EE Mesh • ChaCha20',
+            label: 'Titanium · E2EE Mesh',
             xalign: 0,
             hexpand: true,
             css_classes: ['weave-subtle'],
@@ -879,7 +897,7 @@ class WeaveSettingsApp {
         const refreshBtn = new Gtk.Button({
             tooltip_text: 'Refresh Mesh Status',
             css_classes: ['weave-ghost-icon'],
-            child: svgIcon('refresh', 16, '#cbd5e1', 2.0),
+            child: svgIcon('refresh', 15, '#D4D4D8', 2.0),
         });
         refreshBtn.connect('clicked', () => {
             this._refreshAll();
@@ -891,7 +909,7 @@ class WeaveSettingsApp {
 
         this._stack = new Gtk.Stack({
             transition_type: Gtk.StackTransitionType.CROSSFADE,
-            transition_duration: 150,
+            transition_duration: 140,
             vexpand: true,
             hexpand: true,
         });
@@ -899,6 +917,7 @@ class WeaveSettingsApp {
         this._stack.add_named(this._buildMeshPage(), 'mesh');
         this._stack.add_named(this._buildDeskflowPage(), 'deskflow');
         this._stack.add_named(this._buildMediaPage(), 'media');
+        this._stack.add_named(this._buildClipboardPage(), 'clipboard');
         this._stack.add_named(this._buildContinuityPage(), 'continuity');
         this._stack.add_named(this._buildNetworkPage(), 'network');
 
@@ -908,31 +927,29 @@ class WeaveSettingsApp {
 
     _wrapScrolledPage(innerBox) {
         const clamp = new Adw.Clamp({
-            maximum_size: 860,
-            tightening_threshold: 620,
-            margin_top: 22,
-            margin_bottom: 28,
+            maximum_size: 840,
+            tightening_threshold: 600,
+            margin_top: 20,
+            margin_bottom: 24,
             margin_start: 22,
             margin_end: 22,
             child: innerBox,
         });
-        const scroller = new Gtk.ScrolledWindow({
+        return new Gtk.ScrolledWindow({
             hscrollbar_policy: Gtk.PolicyType.NEVER,
             vscrollbar_policy: Gtk.PolicyType.AUTOMATIC,
             vexpand: true,
             hexpand: true,
             child: clamp,
         });
-        return scroller;
     }
 
     // -----------------------------------------------------------------------
-    // PAGE 1: Mesh & Devices (Hero Cards Grid + Active Live Banners)
+    // PAGE 1: Mesh & Devices
     // -----------------------------------------------------------------------
     _buildMeshPage() {
-        const page = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 20});
+        const page = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 18});
 
-        // Live Active Sessions Container (only visible when Audio / Camera / Deskflow active)
         this._liveSessionsBox = new Gtk.Box({
             orientation: Gtk.Orientation.VERTICAL,
             spacing: 10,
@@ -940,58 +957,54 @@ class WeaveSettingsApp {
         });
         page.append(this._liveSessionsBox);
 
-        // Header Row for Trusted Mesh Grid
         const meshHeader = new Gtk.Box({spacing: 12, valign: Gtk.Align.CENTER});
-        const kickerBox = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 3, hexpand: true});
+        const kickerBox = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 2, hexpand: true});
         this._meshHeadingKicker = makeSectionKicker('YOUR TRUSTED MESH');
         kickerBox.append(this._meshHeadingKicker);
         kickerBox.append(new Gtk.Label({
-            label: 'Connected devices sync clipboard automatically and appear natively in Dolphin & GNOME Files under Weave Devices.',
+            label: 'Connected devices sync clipboard & cameras automatically and mount natively in Dolphin & GNOME Files.',
             xalign: 0,
             wrap: true,
             css_classes: ['weave-muted'],
         }));
         meshHeader.append(kickerBox);
 
-        const openFilesBtn = makeActionButton('folder', 'Open ~/Weave', () => {
-            const path = `${GLib.get_home_dir()}/Weave`;
-            Gio.Subprocess.new(['xdg-open', path], Gio.SubprocessFlags.NONE);
-        });
-        meshHeader.append(openFilesBtn);
+        meshHeader.append(makeActionButton('folder', 'Open ~/Weave', () => {
+            Gio.Subprocess.new(['xdg-open', `${GLib.get_home_dir()}/Weave`], Gio.SubprocessFlags.NONE);
+        }));
         page.append(meshHeader);
 
-        // Responsive 2-Column Device Cards Grid
         this._devicesGrid = new Gtk.FlowBox({
             homogeneous: true,
             min_children_per_line: 1,
             max_children_per_line: 2,
-            row_spacing: 14,
-            column_spacing: 14,
+            row_spacing: 12,
+            column_spacing: 12,
             selection_mode: Gtk.SelectionMode.NONE,
             valign: Gtk.Align.START,
         });
         page.append(this._devicesGrid);
 
-        // Quick Connect Strip at bottom of Mesh page
+        // Quick Direct Link Card (flush-left icon!)
         const quickLinkCard = new Gtk.Box({
             orientation: Gtk.Orientation.HORIZONTAL,
             spacing: 14,
             valign: Gtk.Align.CENTER,
             css_classes: ['weave-card'],
         });
-        quickLinkCard.append(makeIconTile('link', '#60a5fa', 'weave-icon-tile-blue', 18));
+        quickLinkCard.append(makeIconTile('link', '#2DD4BF', 'weave-icon-tile-mint', 18));
         const qlText = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 2, hexpand: true});
-        qlText.append(new Gtk.Label({label: 'Direct IP / Tailscale Link', xalign: 0, css_classes: ['weave-card-title']}));
+        qlText.append(new Gtk.Label({label: 'Direct IP / Cross-Network Link', xalign: 0, css_classes: ['weave-card-title']}));
         qlText.append(new Gtk.Label({
-            label: 'Need to connect across VLANs or Tailscale? Link a peer directly by host:port.',
+            label: 'Configure Weave Mesh Passphrase or link over Tailscale / custom IP.',
             xalign: 0,
             wrap: true,
             css_classes: ['weave-card-sub'],
         }));
         quickLinkCard.append(qlText);
-        quickLinkCard.append(makeActionButton('plus', 'Link Peer', () => {
-            this._navList.select_row(this._navRows[4]);
-        }, 'weave-primary-btn', '#ffffff'));
+        quickLinkCard.append(makeActionButton('plus', 'Configure', () => {
+            this._navList.select_row(this._navRows[5]);
+        }, 'weave-primary-btn', '#061A18'));
         page.append(quickLinkCard);
 
         return this._wrapScrolledPage(page);
@@ -1001,31 +1014,25 @@ class WeaveSettingsApp {
     // PAGE 2: Mouse & Keyboard (Deskflow Visual Monitor Stage)
     // -----------------------------------------------------------------------
     _buildDeskflowPage() {
-        const page = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 20});
+        const page = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 18});
 
-        // Hero Status & Control Card
         const hero = new Gtk.Box({
             orientation: Gtk.Orientation.HORIZONTAL,
-            spacing: 16,
+            spacing: 14,
             valign: Gtk.Align.CENTER,
             css_classes: ['weave-card'],
         });
-        this._deskHeroIcon = makeIconTile('mouse', '#60a5fa', 'weave-icon-tile-blue', 22);
-        hero.append(this._deskHeroIcon);
+        hero.append(makeIconTile('mouse', '#2DD4BF', 'weave-icon-tile-mint', 20));
 
-        const heroText = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 4, hexpand: true});
+        const heroText = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 3, hexpand: true});
         const titleRow = new Gtk.Box({spacing: 10, valign: Gtk.Align.CENTER});
-        titleRow.append(new Gtk.Label({
-            label: 'Seamless Edge Control',
-            xalign: 0,
-            css_classes: ['weave-card-title'],
-        }));
+        titleRow.append(new Gtk.Label({label: 'Seamless Edge Control', xalign: 0, css_classes: ['weave-card-title']}));
         this._deskHeroPill = makePill('Ready', 'weave-pill-muted');
         titleRow.append(this._deskHeroPill);
         heroText.append(titleRow);
 
         this._deskStatusLabel = new Gtk.Label({
-            label: 'Arrange your monitors below, then enable to glide your cursor seamlessly between Linux PCs.',
+            label: 'Arrange your monitors below and click Enable. Portal permissions are remembered automatically.',
             xalign: 0,
             wrap: true,
             css_classes: ['weave-card-sub'],
@@ -1037,34 +1044,33 @@ class WeaveSettingsApp {
         this._deskStartBtn = makeActionButton('mouse', 'Enable Sharing', () => {
             const edge = this._settings?.uc_edge || 'top';
             const peerId = this._pickDeskflowPeerId();
-            this._toast('Starting Wayland InputCapture — approve portal prompt if shown…');
+            this._toast('Starting Seamless Mouse & KB (auto-approves after first grant)…');
             this._proxy?.StartDeskflowRemote(peerId, edge, ([msg], err) => {
                 this._toast(err ? `Deskflow error: ${err.message}` : msg);
                 this._refreshSnapshot();
             });
-        }, 'weave-primary-btn', '#ffffff');
-        this._deskStopBtn = makeActionButton('stop', 'Stop Sharing', () => {
+        }, 'weave-primary-btn', '#061A18');
+        this._deskStopBtn = makeActionButton('stop', 'Stop', () => {
             this._proxy?.StopDeskflowRemote(() => {
                 this._toast('Seamless Mouse & Keyboard stopped');
                 this._refreshSnapshot();
             });
-        }, 'weave-stop-btn', '#fca5a5');
+        }, 'weave-stop-btn', '#FF6961');
         this._deskStopBtn.visible = false;
         deskBtnBox.append(this._deskStartBtn);
         deskBtnBox.append(this._deskStopBtn);
         hero.append(deskBtnBox);
         page.append(hero);
 
-        // Visual Monitor Arrangement Stage
         const stageCard = new Gtk.Box({
             orientation: Gtk.Orientation.VERTICAL,
-            spacing: 16,
+            spacing: 14,
             css_classes: ['weave-desk-stage'],
         });
-        const stageTop = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 4});
+        const stageTop = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 3});
         stageTop.append(makeSectionKicker('DISPLAY ARRANGEMENT'));
         this._layoutHint = new Gtk.Label({
-            label: 'Click where your other PC sits relative to this screen:',
+            label: 'Click where your other PC sits relative to this monitor:',
             xalign: 0,
             wrap: true,
             css_classes: ['weave-muted'],
@@ -1073,13 +1079,13 @@ class WeaveSettingsApp {
         stageCard.append(stageTop);
 
         const grid = new Gtk.Grid({
-            row_spacing: 12,
-            column_spacing: 12,
+            row_spacing: 10,
+            column_spacing: 10,
             halign: Gtk.Align.CENTER,
             row_homogeneous: true,
             column_homogeneous: true,
-            margin_top: 6,
-            margin_bottom: 6,
+            margin_top: 4,
+            margin_bottom: 4,
         });
 
         const makeMonitorSlot = (edge, iconName, title, sub, col, row) => {
@@ -1091,13 +1097,11 @@ class WeaveSettingsApp {
                 valign: Gtk.Align.CENTER,
             });
             const head = new Gtk.Box({spacing: 6, halign: Gtk.Align.CENTER});
-            head.append(svgIcon(iconName, 15, '#93c5fd', 2.2));
+            head.append(svgIcon(iconName, 14, '#2DD4BF', 2.2));
             head.append(new Gtk.Label({label: title, css_classes: ['weave-nav-label']}));
             vbox.append(head);
-            const subLbl = new Gtk.Label({label: sub, css_classes: ['weave-subtle']});
-            vbox.append(subLbl);
+            vbox.append(new Gtk.Label({label: sub, css_classes: ['weave-subtle']}));
             btn.set_child(vbox);
-            btn._subLabel = subLbl;
             btn.connect('clicked', () => this._setSelectedEdge(edge, true));
             this._edgeButtons[edge] = btn;
             grid.attach(btn, col, row, 1, 1);
@@ -1106,7 +1110,6 @@ class WeaveSettingsApp {
         makeMonitorSlot('top', 'arrowUp', 'Above', 'Glide UP', 1, 0);
         makeMonitorSlot('left', 'arrowLeft', 'Left', 'Glide LEFT', 0, 1);
 
-        // Center "This PC" Monitor Silhouette
         const centerMonitor = new Gtk.Box({
             orientation: Gtk.Orientation.VERTICAL,
             spacing: 4,
@@ -1114,8 +1117,8 @@ class WeaveSettingsApp {
             valign: Gtk.Align.CENTER,
             css_classes: ['weave-monitor-center'],
         });
-        const cHead = new Gtk.Box({spacing: 7, halign: Gtk.Align.CENTER});
-        cHead.append(svgIcon('laptop', 16, '#60a5fa', 2.0));
+        const cHead = new Gtk.Box({spacing: 6, halign: Gtk.Align.CENTER});
+        cHead.append(svgIcon('laptop', 15, '#2DD4BF', 2.0));
         cHead.append(new Gtk.Label({label: 'This PC', css_classes: ['weave-card-title']}));
         centerMonitor.append(cHead);
         this._centerPcLabel = new Gtk.Label({
@@ -1129,27 +1132,24 @@ class WeaveSettingsApp {
 
         makeMonitorSlot('right', 'arrowRight', 'Right', 'Glide RIGHT', 2, 1);
         makeMonitorSlot('bottom', 'arrowDown', 'Below', 'Glide DOWN', 1, 2);
-
         stageCard.append(grid);
         page.append(stageCard);
 
-        // Emergency Escape & Stability Guarantees Card
         const safetyCard = new Gtk.Box({
             orientation: Gtk.Orientation.VERTICAL,
-            spacing: 12,
+            spacing: 10,
             css_classes: ['weave-card'],
         });
-        safetyCard.append(makeSectionKicker('INSTANT RETURN SHORTCUTS & ANTI-FREEZE PROTECTION'));
+        safetyCard.append(makeSectionKicker('INSTANT RETURN SHORTCUTS & PERSISTENT APPROVAL'));
         safetyCard.append(new Gtk.Label({
-            label: 'Press any shortcut below at any time to immediately pull mouse & keyboard back to this PC. Held keys and mouse buttons are automatically released on switch or disconnect.',
+            label: 'Wayland restore tokens remember your approval automatically. Absolute cursor sync prevents premature edge bouncing, and held keys release cleanly on return.',
             xalign: 0,
             wrap: true,
             css_classes: ['weave-muted'],
         }));
-        const keyRow = new Gtk.Box({spacing: 10, margin_top: 2});
-        for (const k of ['ScrollLock', 'Pause', 'Ctrl + Alt + Esc', 'Double-Tap Esc']) {
+        const keyRow = new Gtk.Box({spacing: 8, margin_top: 2});
+        for (const k of ['ScrollLock', 'Pause', 'Ctrl + Alt + Esc', 'Double-Tap Esc'])
             keyRow.append(new Gtk.Label({label: k, css_classes: ['weave-keycap']}));
-        }
         safetyCard.append(keyRow);
         page.append(safetyCard);
 
@@ -1157,20 +1157,20 @@ class WeaveSettingsApp {
     }
 
     // -----------------------------------------------------------------------
-    // PAGE 3: Audio Relay & Continuity Camera Studio
+    // PAGE 3: Audio Relay & Dual On-Demand Continuity Cameras
     // -----------------------------------------------------------------------
     _buildMediaPage() {
-        const page = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 20});
+        const page = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 18});
 
-        // 1. Audio Relay Section
+        // 1. Audio Relay Card
         const audioCard = new Gtk.Box({
             orientation: Gtk.Orientation.VERTICAL,
-            spacing: 16,
+            spacing: 14,
             css_classes: ['weave-card'],
         });
 
         const audioTop = new Gtk.Box({spacing: 14, valign: Gtk.Align.CENTER});
-        audioTop.append(makeIconTile('audio', '#60a5fa', 'weave-icon-tile-blue', 20));
+        audioTop.append(makeIconTile('audio', '#2DD4BF', 'weave-icon-tile-mint', 19));
         const audioHeaderTxt = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 2, hexpand: true});
         const aTitleRow = new Gtk.Box({spacing: 10, valign: Gtk.Align.CENTER});
         aTitleRow.append(new Gtk.Label({label: 'Audio Relay', xalign: 0, css_classes: ['weave-card-title']}));
@@ -1186,23 +1186,17 @@ class WeaveSettingsApp {
         audioHeaderTxt.append(this._audioStatusSub);
         audioTop.append(audioHeaderTxt);
 
-        this._audioStopBtn = makeActionButton('stop', 'Stop Audio', () => {
+        this._audioStopBtn = makeActionButton('stop', 'Stop', () => {
             this._proxy?.StopAudioRelayRemote(() => {
                 this._toast('Audio Relay stopped — restored default speaker');
                 this._refreshSnapshot();
             });
-        }, 'weave-stop-btn', '#fca5a5');
+        }, 'weave-stop-btn', '#FF6961');
         this._audioStopBtn.visible = false;
         audioTop.append(this._audioStopBtn);
         audioCard.append(audioTop);
 
-        // Live Volume Control Strip (visible while Audio Relay is active)
-        this._audioVolBox = new Gtk.Box({
-            spacing: 12,
-            valign: Gtk.Align.CENTER,
-            visible: false,
-            margin_top: 2,
-        });
+        this._audioVolBox = new Gtk.Box({spacing: 12, valign: Gtk.Align.CENTER, visible: false});
         this._audioVolBox.append(new Gtk.Label({label: 'Remote Volume', css_classes: ['weave-muted']}));
         this._audioVolScale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 150, 5);
         this._audioVolScale.set_hexpand(true);
@@ -1211,25 +1205,18 @@ class WeaveSettingsApp {
         this._audioVolScale.connect('value-changed', () => {
             if (this._updatingAudioSlider || !this._proxy)
                 return;
-            const v = Math.round(this._audioVolScale.get_value());
-            this._proxy.SetAudioRelayVolumeRemote(v, () => {});
+            this._proxy.SetAudioRelayVolumeRemote(Math.round(this._audioVolScale.get_value()), () => {});
         });
         this._audioVolBox.append(this._audioVolScale);
         audioCard.append(this._audioVolBox);
 
-        // Output Mode Segmented Control (Clean 3-option bar — ZERO truncation!)
         audioCard.append(makeSectionKicker('OUTPUT ROUTING MODE'));
-        const segWrap = new Gtk.Box({
-            spacing: 6,
-            homogeneous: true,
-            css_classes: ['weave-segment-wrap'],
-        });
-        const modeDefs = [
+        const segWrap = new Gtk.Box({spacing: 5, homogeneous: true, css_classes: ['weave-segment-wrap']});
+        for (const [val, title, sub] of [
             ['exclusive', 'Peer Only', 'Silence PC & control volume'],
             ['both', 'Both Devices', 'PC + Peer simultaneously'],
             ['virtual_only', 'Per-App Sink', 'Route selected apps only'],
-        ];
-        for (const [val, title, sub] of modeDefs) {
+        ]) {
             const btn = new Gtk.Button({css_classes: ['weave-segment-btn']});
             const v = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 2, halign: Gtk.Align.CENTER});
             v.append(new Gtk.Label({label: title, css_classes: ['weave-nav-label']}));
@@ -1241,7 +1228,6 @@ class WeaveSettingsApp {
         }
         audioCard.append(segWrap);
 
-        // Quick Launch Audio Targets
         audioCard.append(makeSectionKicker('STREAM AUDIO TO DEVICE'));
         this._audioTargetsBox = new Gtk.FlowBox({
             selection_mode: Gtk.SelectionMode.NONE,
@@ -1252,23 +1238,23 @@ class WeaveSettingsApp {
         audioCard.append(this._audioTargetsBox);
         page.append(audioCard);
 
-        // 2. Continuity Camera & Webcam Studio Section
+        // 2. Dual On-Demand Continuity Camera Studio
         const camCard = new Gtk.Box({
             orientation: Gtk.Orientation.VERTICAL,
-            spacing: 16,
+            spacing: 14,
             css_classes: ['weave-cam-studio'],
         });
 
         const camTop = new Gtk.Box({spacing: 14, valign: Gtk.Align.CENTER});
-        camTop.append(makeIconTile('camera', '#fbbf24', 'weave-icon-tile-amber', 20));
+        camTop.append(makeIconTile('camera', '#FBBF24', 'weave-icon-tile-amber', 19));
         const camTxt = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 2, hexpand: true});
         const cTitleRow = new Gtk.Box({spacing: 10, valign: Gtk.Align.CENTER});
-        cTitleRow.append(new Gtk.Label({label: 'Continuity Camera & Webcam', xalign: 0, css_classes: ['weave-card-title']}));
-        this._camStatusPill = makePill('Idle', 'weave-pill-muted');
+        cTitleRow.append(new Gtk.Label({label: 'On-Demand Virtual Cameras', xalign: 0, css_classes: ['weave-card-title']}));
+        this._camStatusPill = makePill('Auto Standby', 'weave-pill-mint');
         cTitleRow.append(this._camStatusPill);
         camTxt.append(cTitleRow);
         this._camStatusSub = new Gtk.Label({
-            label: 'Use your phone rear lens or another PC webcam as a native /dev/video10 camera in Google Meet, Chrome, Firefox, Zoom & OBS.',
+            label: 'Cameras stay OFF (zero LED, zero battery drain) until Google Meet, Chrome, Firefox, or OBS opens "Weave Phone Camera" or "Weave Desktop Webcam".',
             xalign: 0,
             wrap: true,
             css_classes: ['weave-card-sub'],
@@ -1276,17 +1262,21 @@ class WeaveSettingsApp {
         camTxt.append(this._camStatusSub);
         camTop.append(camTxt);
 
-        this._camStopBtn = makeActionButton('stop', 'Stop Camera', () => {
+        this._camStopBtn = makeActionButton('stop', 'Stop', () => {
             this._proxy?.StopCameraRemote(() => {
-                this._toast('Camera / Webcam stopped');
+                this._toast('All remote cameras stopped');
                 this._refreshSnapshot();
             });
-        }, 'weave-stop-btn', '#fca5a5');
+        }, 'weave-stop-btn', '#FF6961');
         this._camStopBtn.visible = false;
         camTop.append(this._camStopBtn);
         camCard.append(camTop);
 
-        camCard.append(makeSectionKicker('START CAMERA FROM DEVICE'));
+        // Live Virtual Camera Slots List
+        this._camSlotsBox = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 8});
+        camCard.append(this._camSlotsBox);
+
+        camCard.append(makeSectionKicker('ARM / REFRESH CAMERA SLOT'));
         this._camTargetsBox = new Gtk.FlowBox({
             selection_mode: Gtk.SelectionMode.NONE,
             row_spacing: 8,
@@ -1300,23 +1290,44 @@ class WeaveSettingsApp {
     }
 
     // -----------------------------------------------------------------------
-    // PAGE 4: Continuity Toggles (Matching Mockup Settings Groups)
+    // PAGE 4: Encrypted Clipboard Vault (Synced Across All 3 Devices + 2FA)
+    // -----------------------------------------------------------------------
+    _buildClipboardPage() {
+        const page = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 16});
+
+        const head = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 3});
+        head.append(makeSectionKicker('ENCRYPTED CLIPBOARD VAULT (LAST 15 CLIPS)'));
+        head.append(new Gtk.Label({
+            label: 'Text and 2FA codes copied on any trusted device appear here automatically. 2FA codes auto-expire after 90 seconds for privacy.',
+            xalign: 0,
+            wrap: true,
+            css_classes: ['weave-muted'],
+        }));
+        page.append(head);
+
+        this._clipListBox = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 8});
+        page.append(this._clipListBox);
+
+        return this._wrapScrolledPage(page);
+    }
+
+    // -----------------------------------------------------------------------
+    // PAGE 5: Continuity Feature Toggles
     // -----------------------------------------------------------------------
     _buildContinuityPage() {
-        const page = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 22});
+        const page = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 20});
 
         const group1 = new Adw.PreferencesGroup({
             title: 'Continuity Across All Devices',
-            description: 'Toggles apply instantaneously across KDE Plasma, GNOME Shell, and your encrypted mesh',
+            description: 'Toggles apply instantaneously across CachyOS KDE, Ubuntu GNOME, and Android',
         });
-        const coreDefs = [
-            ['clipboard_sync', 'Universal Clipboard', 'Instant sync for text, screenshots, and 2FA codes across Phone, CachyOS and Ubuntu'],
-            ['handoff_sync', 'App Handoff', 'Continue active browser tabs and apps via native notifications and dock badges'],
+        for (const [key, title, subtitle] of [
+            ['clipboard_sync', 'Universal Clipboard and 2FA Auto-Paste', 'Instant sync for text, screenshots, and SMS OTP codes across Phone, CachyOS and Ubuntu'],
+            ['handoff_sync', 'App Handoff', 'Continue active browser tabs and apps via native notifications and top-bar pills'],
             ['calls_audio', 'Native Calls and PipeWire Audio', 'Answer cellular calls on Linux with automatic MPRIS media pause and headset routing'],
-            ['notifications_sync', 'Unified Notifications and Inline Reply', 'Receive phone notifications and send WhatsApp/SMS replies directly from Linux'],
+            ['notifications_sync', 'Unified Notifications and Inline Reply', 'Receive phone notifications and reply inline directly from Linux'],
             ['focus_sync', 'Two-Way Focus / Do Not Disturb Sync', 'Mirror Do Not Disturb state automatically across all trusted devices'],
-        ];
-        for (const [key, title, subtitle] of coreDefs) {
+        ]) {
             const row = new Adw.SwitchRow({title, subtitle, active: true, use_markup: false});
             row.connect('notify::active', () => this._saveFeatureToggle(key, row.active));
             this._switches[key] = row;
@@ -1326,15 +1337,14 @@ class WeaveSettingsApp {
 
         const group2 = new Adw.PreferencesGroup({
             title: 'Hardware, Sharing and Security',
-            description: 'Direct LAN / Wi-Fi P2P transfers, virtual cameras, and BLE proximity security',
+            description: 'Direct LAN / Wi-Fi P2P transfers, on-demand virtual cameras, and BLE proximity security',
         });
-        const hwDefs = [
+        for (const [key, title, subtitle] of [
             ['airdrop_auto_accept', 'Auto-Accept AirDrop from Trusted Devices', 'Save incoming files directly to ~/Downloads/Weave without prompting'],
-            ['continuity_camera', 'Continuity Camera and Mic', 'Expose phone or remote PC camera as a native virtual webcam (/dev/video10)'],
+            ['continuity_camera', 'On-Demand Continuity Camera and Webcam', 'Auto-arm Weave Phone Camera and Weave Desktop Webcam when peers connect (LED stays off until Meet opens)'],
             ['instant_hotspot', 'Instant Hotspot and Routerless P2P', 'Wake phone hotspot or direct Wi-Fi P2P link automatically'],
             ['proximity_unlock', 'Proximity Auto-Unlock and Walk-Away Lock', 'BLE RSSI and cryptographic proximity verification for KDE and GNOME lock screens'],
-        ];
-        for (const [key, title, subtitle] of hwDefs) {
+        ]) {
             const row = new Adw.SwitchRow({title, subtitle, active: true, use_markup: false});
             row.connect('notify::active', () => this._saveFeatureToggle(key, row.active));
             this._switches[key] = row;
@@ -1346,14 +1356,14 @@ class WeaveSettingsApp {
     }
 
     // -----------------------------------------------------------------------
-    // PAGE 5: Network, Mesh Passphrase & Seamless Updates
+    // PAGE 6: Network, Mesh Passphrase & Seamless Updates
     // -----------------------------------------------------------------------
     _buildNetworkPage() {
-        const page = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 22});
+        const page = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 20});
 
         const meshGroup = new Adw.PreferencesGroup({
             title: 'Mesh Account and Direct Link',
-            description: 'Set the same Mesh Passphrase on your devices for automatic BLE discovery and routerless P2P',
+            description: 'Set the same Mesh Passphrase on all 3 devices for Apple-style BLE identity and direct P2P / Tailscale linking',
         });
         this._accountKeyRow = new Adw.EntryRow({
             title: 'Weave Mesh Passphrase (Optional)',
@@ -1365,13 +1375,13 @@ class WeaveSettingsApp {
             const key = this._accountKeyRow.get_text().trim();
             this._settings.mesh_account_key = key.length > 0 ? key : null;
             this._proxy.UpdateSettingsRemote(JSON.stringify(this._settings), (_r, err) => {
-                this._toast(err ? `Save failed: ${err.message}` : 'Mesh Passphrase updated');
+                this._toast(err ? `Save failed: ${err.message}` : 'Mesh Passphrase saved');
             });
         });
         meshGroup.add(this._accountKeyRow);
 
         const connectRow = new Adw.EntryRow({
-            title: 'Direct Peer Address (e.g. 192.168.1.128:42421)',
+            title: 'Direct Peer Address (e.g. 192.168.1.128:42421 or Tailscale IP:42421)',
             show_apply_button: true,
         });
         connectRow.connect('apply', () => {
@@ -1388,7 +1398,7 @@ class WeaveSettingsApp {
 
         const updateGroup = new Adw.PreferencesGroup({
             title: 'Seamless Updates (GitHub Releases)',
-            description: 'Automatically keep CachyOS, Ubuntu, and Android on the latest release without manual reinstalls',
+            description: 'Automatically keep CachyOS, Ubuntu, and Android updated without manual reinstalls',
         });
         this._updateRepoRow = new Adw.EntryRow({
             title: 'GitHub Repository (owner/repo)',
@@ -1419,7 +1429,7 @@ class WeaveSettingsApp {
 
         const updateActionRow = new Adw.ActionRow({
             title: 'Weave Updater',
-            subtitle: 'Hot-swaps daemon, CLI, Plasma widget, GNOME extension and desktop app',
+            subtitle: 'Hot-swaps daemon, CLI, Plasma widget, GNOME extension, icons and desktop app',
             use_markup: false,
         });
         const updBtnBox = new Gtk.Box({spacing: 8, valign: Gtk.Align.CENTER});
@@ -1444,7 +1454,7 @@ class WeaveSettingsApp {
             this._proxy?.ApplyUpdateRemote(repo, ([msg], err) => {
                 this._toast(err ? `Update failed: ${err.message}` : msg);
             });
-        }, 'weave-primary-btn', '#ffffff'));
+        }, 'weave-primary-btn', '#061A18'));
         updateActionRow.add_suffix(updBtnBox);
         updateGroup.add(updateActionRow);
         page.append(updateGroup);
@@ -1453,7 +1463,7 @@ class WeaveSettingsApp {
     }
 
     // -----------------------------------------------------------------------
-    // D-Bus Connection & Debounced Reactive Refresh (Zero Background Polling!)
+    // D-Bus Reactive Engine (Zero Background Polling!)
     // -----------------------------------------------------------------------
     _initDbus() {
         this._proxy = new WeaveProxy(
@@ -1472,6 +1482,7 @@ class WeaveSettingsApp {
         this._proxy.connectSignal('DevicesChanged', () => this._scheduleRefresh());
         this._proxy.connectSignal('AudioRelayChanged', () => this._scheduleRefresh());
         this._proxy.connectSignal('CameraStatusChanged', () => this._scheduleRefresh());
+        this._proxy.connectSignal('ClipboardReceived', () => this._scheduleRefresh());
     }
 
     _scheduleRefresh() {
@@ -1526,54 +1537,17 @@ class WeaveSettingsApp {
             return;
 
         this._proxy.GetStatusSnapshotRemote(([raw], err) => {
-            if (err) {
-                // Graceful fallback if talking to an older daemon during upgrade
-                this._fallbackRefresh();
+            if (err)
                 return;
-            }
             try {
                 const snap = JSON.parse(raw);
                 this._devices = Array.isArray(snap.devices) ? snap.devices : [];
                 this._audioStatus = snap.audio || {active: false};
-                this._cameraStatus = snap.camera || {active: false};
+                this._cameraStatus = snap.camera || {active: false, slots: []};
                 this._deskflowStatus = snap.deskflow || {active: false};
+                this._clipboardVault = Array.isArray(snap.clipboard) ? snap.clipboard : [];
                 this._applySnapshotToUi();
             } catch (_e) {}
-        });
-    }
-
-    _fallbackRefresh() {
-        this._proxy.ListDevicesRemote(([raw], err) => {
-            if (!err) {
-                try {
-                    this._devices = JSON.parse(raw);
-                    this._applySnapshotToUi();
-                } catch (_e) {}
-            }
-        });
-        this._proxy.GetAudioRelayStatusRemote(([raw], err) => {
-            if (!err) {
-                try {
-                    this._audioStatus = JSON.parse(raw);
-                    this._applySnapshotToUi();
-                } catch (_e) {}
-            }
-        });
-        this._proxy.GetCameraStatusRemote(([raw], err) => {
-            if (!err) {
-                try {
-                    this._cameraStatus = JSON.parse(raw);
-                    this._applySnapshotToUi();
-                } catch (_e) {}
-            }
-        });
-        this._proxy.GetDeskflowStatusRemote(([raw], err) => {
-            if (!err) {
-                try {
-                    this._deskflowStatus = JSON.parse(raw);
-                    this._applySnapshotToUi();
-                } catch (_e) {}
-            }
         });
     }
 
@@ -1584,9 +1558,8 @@ class WeaveSettingsApp {
         const connectedCount = this._devices.filter(d => d.connected).length;
         const totalMesh = 1 + this._devices.length;
 
-        // Sidebar status & badges
         if (connectedCount > 0) {
-            this._sidebarMeshSub.set_label(`${connectedCount} connected • E2EE`);
+            this._sidebarMeshSub.set_label(`${connectedCount} connected · E2EE`);
             this._sidebarMeshSub.set_css_classes(['weave-brand-sub']);
             this._headerLivePill.set_label(`● ${connectedCount} Online`);
             this._headerLivePill.set_css_classes(['weave-pill-green']);
@@ -1600,21 +1573,21 @@ class WeaveSettingsApp {
         this._navBadges.mesh.set_label(String(totalMesh));
         this._navBadges.mesh.visible = true;
 
+        this._navBadges.deskflow.visible = Boolean(this._deskflowStatus.active);
         if (this._deskflowStatus.active) {
             this._navBadges.deskflow.set_label('LIVE');
             this._navBadges.deskflow.set_css_classes(['weave-nav-badge-live']);
-            this._navBadges.deskflow.visible = true;
-        } else {
-            this._navBadges.deskflow.visible = false;
         }
 
+        this._navBadges.media.visible = Boolean(this._audioStatus.active || this._cameraStatus.active);
         if (this._audioStatus.active || this._cameraStatus.active) {
             this._navBadges.media.set_label('LIVE');
             this._navBadges.media.set_css_classes(['weave-nav-badge-live']);
-            this._navBadges.media.visible = true;
-        } else {
-            this._navBadges.media.visible = false;
         }
+
+        this._navBadges.clipboard.visible = this._clipboardVault.length > 0;
+        if (this._clipboardVault.length > 0)
+            this._navBadges.clipboard.set_label(String(this._clipboardVault.length));
 
         this._meshHeadingKicker.set_label(`YOUR TRUSTED MESH (${totalMesh} ${totalMesh === 1 ? 'DEVICE' : 'DEVICES'})`);
 
@@ -1622,6 +1595,7 @@ class WeaveSettingsApp {
         this._renderDevicesGrid();
         this._renderDeskflowState();
         this._renderMediaState();
+        this._renderClipboardVault();
     }
 
     _renderLiveBanners() {
@@ -1632,10 +1606,10 @@ class WeaveSettingsApp {
             anyLive = true;
             const edge = (this._deskflowStatus.edge || 'top').toUpperCase();
             const desc = this._deskflowStatus.role === 'server'
-                ? `Glide cursor ${edge} onto ${this._deskflowStatus.peer_name} • ScrollLock returns`
+                ? `Glide cursor ${edge} onto ${this._deskflowStatus.peer_name} · ScrollLock returns`
                 : `Receiving shared mouse & keyboard (glide ${edge} to return)`;
-            const row = new Gtk.Box({spacing: 12, valign: Gtk.Align.CENTER, css_classes: ['weave-live-banner-blue']});
-            row.append(makeIconTile('mouse', '#60a5fa', 'weave-icon-tile-blue', 18));
+            const row = new Gtk.Box({spacing: 12, valign: Gtk.Align.CENTER, css_classes: ['weave-live-banner-mint']});
+            row.append(makeIconTile('mouse', '#2DD4BF', 'weave-icon-tile-mint', 18));
             const txt = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 2, hexpand: true});
             txt.append(new Gtk.Label({label: 'Mouse & Keyboard Sharing Active', xalign: 0, css_classes: ['weave-card-title']}));
             txt.append(new Gtk.Label({label: desc, xalign: 0, wrap: true, css_classes: ['weave-card-sub']}));
@@ -1645,55 +1619,50 @@ class WeaveSettingsApp {
                     this._toast('Seamless Mouse & Keyboard stopped');
                     this._refreshSnapshot();
                 });
-            }, 'weave-stop-btn', '#fca5a5'));
+            }, 'weave-stop-btn', '#FF6961'));
             this._liveSessionsBox.append(row);
         }
 
         if (this._audioStatus.active) {
             anyLive = true;
-            const modeLbl = this._audioStatus.mode === 'both'
-                ? 'Both Devices'
-                : this._audioStatus.mode === 'virtual_only'
-                    ? 'Per-App Sink'
-                    : 'Peer Only';
+            const modeLbl = this._audioStatus.mode === 'both' ? 'Both Devices' : this._audioStatus.mode === 'virtual_only' ? 'Per-App Sink' : 'Peer Only';
             const desc = this._audioStatus.direction === 'send_to_peer'
                 ? `Playing PC audio on ${this._audioStatus.peer_name} (${modeLbl})`
                 : `Receiving live audio from ${this._audioStatus.peer_name}`;
             const row = new Gtk.Box({spacing: 12, valign: Gtk.Align.CENTER, css_classes: ['weave-live-banner-green']});
-            row.append(makeIconTile('audio', '#4ade80', 'weave-icon-tile-green', 18));
+            row.append(makeIconTile('audio', '#30D158', 'weave-icon-tile-green', 18));
             const txt = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 2, hexpand: true});
             txt.append(new Gtk.Label({label: 'Audio Relay Live', xalign: 0, css_classes: ['weave-card-title']}));
             txt.append(new Gtk.Label({label: desc, xalign: 0, wrap: true, css_classes: ['weave-card-sub']}));
             row.append(txt);
-            row.append(makeActionButton('audio', 'Controls', () => {
-                this._navList.select_row(this._navRows[2]);
-            }));
+            row.append(makeActionButton('audio', 'Controls', () => this._navList.select_row(this._navRows[2])));
             row.append(makeActionButton('stop', 'Stop', () => {
                 this._proxy?.StopAudioRelayRemote(() => {
                     this._toast('Audio Relay stopped');
                     this._refreshSnapshot();
                 });
-            }, 'weave-stop-btn', '#fca5a5'));
+            }, 'weave-stop-btn', '#FF6961'));
             this._liveSessionsBox.append(row);
         }
 
         if (this._cameraStatus.active) {
             anyLive = true;
+            const devNode = this._cameraStatus.device || '/dev/video10';
             const desc = this._cameraStatus.direction === 'sending'
                 ? `Sharing this PC's webcam → ${this._cameraStatus.peer_name}`
-                : `Live from ${this._cameraStatus.peer_name} on /dev/video10`;
+                : `Recording live from ${this._cameraStatus.peer_name} (${devNode})`;
             const row = new Gtk.Box({spacing: 12, valign: Gtk.Align.CENTER, css_classes: ['weave-live-banner-amber']});
-            row.append(makeIconTile('camera', '#fbbf24', 'weave-icon-tile-amber', 18));
+            row.append(makeIconTile('camera', '#FBBF24', 'weave-icon-tile-amber', 18));
             const txt = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 2, hexpand: true});
             txt.append(new Gtk.Label({label: 'Camera / Webcam Live', xalign: 0, css_classes: ['weave-card-title']}));
             txt.append(new Gtk.Label({label: desc, xalign: 0, wrap: true, css_classes: ['weave-card-sub']}));
             row.append(txt);
-            row.append(makeActionButton('stop', 'Stop Camera', () => {
+            row.append(makeActionButton('stop', 'Stop', () => {
                 this._proxy?.StopCameraRemote(() => {
                     this._toast('Camera stopped');
                     this._refreshSnapshot();
                 });
-            }, 'weave-stop-btn', '#fca5a5'));
+            }, 'weave-stop-btn', '#FF6961'));
             this._liveSessionsBox.append(row);
         }
 
@@ -1702,19 +1671,14 @@ class WeaveSettingsApp {
 
     _renderDevicesGrid() {
         clearFlowBox(this._devicesGrid);
-
-        // Card 1: This Device (Always first, accented blue like the mockup)
         this._devicesGrid.append(this._buildLocalDeviceCard());
 
-        // Peer Cards (Connected first, then pending, then offline)
         const sorted = [...this._devices].sort((a, b) => {
             const score = d => (d.connected ? 3 : d.pairing_pending ? 2 : d.trusted ? 1 : 0);
             return score(b) - score(a);
         });
-
-        for (const dev of sorted) {
+        for (const dev of sorted)
             this._devicesGrid.append(this._buildPeerDeviceCard(dev));
-        }
     }
 
     _buildLocalDeviceCard() {
@@ -1734,33 +1698,26 @@ class WeaveSettingsApp {
         const iconName = dev.kind === 'desktop' ? 'desktop' : 'laptop';
 
         const topRow = new Gtk.Box({spacing: 10, valign: Gtk.Align.CENTER});
-        topRow.append(makeIconTile(iconName, '#60a5fa', 'weave-icon-tile-blue', 20));
-        topRow.append(new Gtk.Box({hexpand: true}));
-        topRow.append(makePill('This Device', 'weave-pill-blue'));
-        card.append(topRow);
-
-        const info = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 3});
+        topRow.append(makeIconTile(iconName, '#2DD4BF', 'weave-icon-tile-mint', 19));
+        const info = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 1, hexpand: true});
+        info.append(new Gtk.Label({label: dev.device_name, xalign: 0, wrap: true, css_classes: ['weave-card-title']}));
+        const bat = dev.battery_percent != null ? ` · ${dev.battery_percent}%` : '';
         info.append(new Gtk.Label({
-            label: dev.device_name,
-            xalign: 0,
-            wrap: true,
-            css_classes: ['weave-card-title'],
-        }));
-        const bat = dev.battery_percent != null ? ` • ${dev.battery_percent}%` : '';
-        info.append(new Gtk.Label({
-            label: `${dev.os_name}${bat} • ID ${(dev.device_id || '').slice(0, 8)}`,
+            label: `${dev.os_name}${bat}`,
             xalign: 0,
             wrap: true,
             css_classes: ['weave-card-sub'],
         }));
-        card.append(info);
+        topRow.append(info);
+        topRow.append(makePill('This Device', 'weave-pill-mint'));
+        card.append(topRow);
 
         const footer = new Gtk.Box({spacing: 8, margin_top: 4, valign: Gtk.Align.END, vexpand: true});
-        footer.append(makePill('Ed25519 • E2EE', 'weave-pill-muted'));
+        footer.append(makePill(`ID ${(dev.device_id || '').slice(0, 8)}`, 'weave-pill-muted'));
+        footer.append(makePill('Ed25519 · E2EE', 'weave-pill-muted'));
         card.append(footer);
 
-        const wrap = new Gtk.FlowBoxChild({can_focus: false, child: card});
-        return wrap;
+        return new Gtk.FlowBoxChild({can_focus: false, child: card});
     }
 
     _buildPeerDeviceCard(dev) {
@@ -1773,49 +1730,16 @@ class WeaveSettingsApp {
 
         const iconName = dev.kind === 'phone' ? 'phone' : dev.kind === 'desktop' ? 'desktop' : 'laptop';
 
-        // Top Row: Icon Tile + Status Pill + Overflow Menu (Unpair)
-        const topRow = new Gtk.Box({spacing: 8, valign: Gtk.Align.CENTER});
+        // Flush-Left Header: Icon + Name/Meta + Status Pill + Overflow Menu
+        const topRow = new Gtk.Box({spacing: 10, valign: Gtk.Align.CENTER});
         topRow.append(makeIconTile(
             iconName,
-            isOnline ? '#4ade80' : '#94a3b8',
-            isOnline ? 'weave-icon-tile-green' : 'weave-icon-tile',
-            20
+            isOnline ? '#2DD4BF' : '#A1A1AA',
+            isOnline ? 'weave-icon-tile-mint' : 'weave-icon-tile',
+            19
         ));
-        topRow.append(new Gtk.Box({hexpand: true}));
 
-        if (isOnline) {
-            topRow.append(makePill('● Connected', 'weave-pill-green'));
-        } else if (dev.pairing_pending) {
-            topRow.append(makePill('● Verify Code', 'weave-pill-amber'));
-        } else if (dev.trusted) {
-            topRow.append(makePill('Offline', 'weave-pill-muted'));
-        } else {
-            topRow.append(makePill('Nearby', 'weave-pill-blue'));
-        }
-
-        if (dev.trusted) {
-            const menuBtn = new Gtk.MenuButton({
-                css_classes: ['weave-ghost-icon'],
-                tooltip_text: 'Device Options',
-                child: svgIcon('more', 16, '#94a3b8', 2.0),
-            });
-            const popBox = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 6, margin_top: 6, margin_bottom: 6, margin_start: 6, margin_end: 6});
-            const unpairBtn = makeActionButton('stop', 'Unpair Device', () => {
-                menuBtn.popdown();
-                this._proxy?.UnpairRemote(dev.device_id, () => {
-                    this._toast(`Unpaired ${dev.device_name}`);
-                    this._refreshSnapshot();
-                });
-            }, 'weave-stop-btn', '#fca5a5');
-            popBox.append(unpairBtn);
-            const pop = new Gtk.Popover({child: popBox});
-            menuBtn.set_popover(pop);
-            topRow.append(menuBtn);
-        }
-        card.append(topRow);
-
-        // Device Name + Subtitle (Never crushed!)
-        const info = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 3});
+        const info = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 1, hexpand: true});
         info.append(new Gtk.Label({
             label: dev.device_name,
             xalign: 0,
@@ -1824,56 +1748,80 @@ class WeaveSettingsApp {
         }));
         const metaParts = [dev.os_name || 'Device'];
         if (dev.battery_percent != null)
-            metaParts.push(`${dev.battery_percent}% Battery`);
+            metaParts.push(`${dev.battery_percent}%`);
         if (isOnline && dev.address)
             metaParts.push(dev.address.split(':')[0]);
-        else if (dev.trusted && !dev.connected)
-            metaParts.push('Trusted');
         info.append(new Gtk.Label({
-            label: metaParts.join(' • '),
+            label: metaParts.join(' · '),
             xalign: 0,
             wrap: true,
             css_classes: ['weave-card-sub'],
         }));
-        card.append(info);
+        topRow.append(info);
 
-        // Action Area
+        if (isOnline)
+            topRow.append(makePill('● Online', 'weave-pill-green'));
+        else if (dev.pairing_pending)
+            topRow.append(makePill('● Verify', 'weave-pill-amber'));
+        else if (dev.trusted)
+            topRow.append(makePill('Offline', 'weave-pill-muted'));
+        else
+            topRow.append(makePill('Nearby', 'weave-pill-mint'));
+
+        if (dev.trusted) {
+            const menuBtn = new Gtk.MenuButton({
+                css_classes: ['weave-ghost-icon'],
+                tooltip_text: 'Device Options',
+                child: svgIcon('more', 15, '#A1A1AA', 2.0),
+            });
+            const popBox = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 6, margin_top: 6, margin_bottom: 6, margin_start: 6, margin_end: 6});
+            popBox.append(makeActionButton('stop', 'Unpair Device', () => {
+                menuBtn.popdown();
+                this._proxy?.UnpairRemote(dev.device_id, () => {
+                    this._toast(`Unpaired ${dev.device_name}`);
+                    this._refreshSnapshot();
+                });
+            }, 'weave-stop-btn', '#FF6961'));
+            menuBtn.set_popover(new Gtk.Popover({child: popBox}));
+            topRow.append(menuBtn);
+        }
+        card.append(topRow);
+
+        // Action Pills Area
         if (dev.pairing_pending) {
             if (dev.sas_code) {
-                const sas = new Gtk.Label({
+                card.append(new Gtk.Label({
                     label: dev.sas_code,
                     halign: Gtk.Align.CENTER,
                     css_classes: ['weave-sas-box'],
-                });
-                card.append(sas);
+                }));
             }
-            const pairRow = new Gtk.Box({spacing: 8, homogeneous: true, margin_top: 4});
+            const pairRow = new Gtk.Box({spacing: 8, homogeneous: true});
             pairRow.append(makeActionButton('check', 'Trust Device', () => {
                 this._proxy?.AcceptPairRemote(dev.device_id, () => {
                     this._toast(`Trusted ${dev.device_name}`);
                     this._refreshSnapshot();
                 });
-            }, 'weave-primary-btn', '#ffffff'));
+            }, 'weave-primary-btn', '#061A18'));
             pairRow.append(makeActionButton(null, 'Decline', () => {
                 this._proxy?.RejectPairRemote(dev.device_id, () => this._refreshSnapshot());
             }));
             card.append(pairRow);
         } else if (!dev.trusted) {
-            const pairRow = new Gtk.Box({spacing: 8, margin_top: 4});
+            const pairRow = new Gtk.Box({spacing: 8});
             pairRow.append(makeActionButton('plus', 'Pair Device', () => {
                 this._proxy?.RequestPairRemote(dev.device_id, ([sas], err) => {
                     this._toast(err ? `Pair error: ${err.message}` : `Verify code [${sas}] on ${dev.device_name}`);
                     this._refreshSnapshot();
                 });
-            }, 'weave-primary-btn', '#ffffff'));
+            }, 'weave-primary-btn', '#061A18'));
             card.append(pairRow);
         } else if (isOnline) {
             const actionsFlow = new Gtk.FlowBox({
                 selection_mode: Gtk.SelectionMode.NONE,
-                row_spacing: 7,
-                column_spacing: 7,
-                max_children_per_line: 3,
-                margin_top: 4,
+                row_spacing: 6,
+                column_spacing: 6,
+                max_children_per_line: 4,
                 vexpand: true,
                 valign: Gtk.Align.END,
             });
@@ -1883,14 +1831,13 @@ class WeaveSettingsApp {
                 child: makeActionButton('folder', dev.kind === 'phone' ? 'Photos' : 'Files', () => {
                     const target = `${GLib.get_home_dir()}/Weave/${dev.device_name}/Photos`;
                     const fallback = `${GLib.get_home_dir()}/Weave`;
-                    const openPath = GLib.file_test(target, GLib.FileTest.EXISTS) ? target : fallback;
-                    Gio.Subprocess.new(['xdg-open', openPath], Gio.SubprocessFlags.NONE);
+                    Gio.Subprocess.new(['xdg-open', GLib.file_test(target, GLib.FileTest.EXISTS) ? target : fallback], Gio.SubprocessFlags.NONE);
                 }),
             }));
 
             actionsFlow.append(new Gtk.FlowBoxChild({
                 can_focus: false,
-                child: makeActionButton('audio', 'Play Audio', () => {
+                child: makeActionButton('audio', 'Audio', () => {
                     const mode = this._settings?.audio_relay_mode || 'exclusive';
                     this._proxy?.StartAudioRelayModeRemote(dev.device_id, 'send_to_peer', mode, (_r, e) => {
                         this._toast(e ? `Audio error: ${e.message}` : `Playing PC audio on ${dev.device_name}`);
@@ -1914,9 +1861,10 @@ class WeaveSettingsApp {
 
             actionsFlow.append(new Gtk.FlowBoxChild({
                 can_focus: false,
-                child: makeActionButton('camera', dev.kind === 'phone' ? '4K Cam' : 'Webcam', () => {
+                child: makeActionButton('camera', dev.kind === 'phone' ? 'Cam Ready' : 'Webcam', () => {
                     this._proxy?.ControlCameraRemote(dev.device_id, 'start', 'rear_wide', false, true, (_r, e) => {
-                        this._toast(e ? `Camera error: ${e.message}` : `Camera started from ${dev.device_name}`);
+                        const camLabel = dev.kind === 'phone' ? 'Weave Phone Camera' : 'Weave Desktop Webcam';
+                        this._toast(e ? `Camera error: ${e.message}` : `${camLabel} armed — open Google Meet or OBS to start automatically`);
                         this._refreshSnapshot();
                     });
                 }),
@@ -1931,16 +1879,14 @@ class WeaveSettingsApp {
 
             card.append(actionsFlow);
         } else {
-            const offlineHint = new Gtk.Label({
+            card.append(new Gtk.Label({
                 label: 'Open Weave on this device on the same network to reconnect automatically.',
                 xalign: 0,
                 wrap: true,
-                margin_top: 4,
                 vexpand: true,
                 valign: Gtk.Align.END,
                 css_classes: ['weave-subtle'],
-            });
-            card.append(offlineHint);
+            }));
         }
 
         return new Gtk.FlowBoxChild({can_focus: false, child: card});
@@ -1963,7 +1909,7 @@ class WeaveSettingsApp {
             this._deskHeroPill.set_label('Ready');
             this._deskHeroPill.set_css_classes(['weave-pill-muted']);
             this._deskStatusLabel.set_label(
-                'Choose where your other Linux PC sits relative to this monitor, then click Enable Sharing.'
+                'Choose where your other PC sits relative to this monitor, then click Enable Sharing.'
             );
             this._deskStartBtn.visible = true;
             this._deskStopBtn.visible = false;
@@ -1971,7 +1917,6 @@ class WeaveSettingsApp {
     }
 
     _renderMediaState() {
-        // Audio status
         const a = this._audioStatus;
         if (a.active) {
             const modeLbl = a.mode === 'both' ? 'Both Devices' : a.mode === 'virtual_only' ? 'Per-App Sink' : 'Peer Only';
@@ -1995,27 +1940,46 @@ class WeaveSettingsApp {
             this._audioStopBtn.visible = false;
         }
 
-        // Camera status
         const c = this._cameraStatus;
+        const slots = Array.isArray(c.slots) ? c.slots : [];
         if (c.active) {
-            this._camStatusPill.set_label('● Live');
+            this._camStatusPill.set_label('● Recording Live');
             this._camStatusPill.set_css_classes(['weave-pill-amber']);
             this._camStatusSub.set_label(
                 c.direction === 'sending'
                     ? `Sharing this PC's webcam → ${c.peer_name}`
-                    : `Live feed from ${c.peer_name} active on /dev/video10 (ready in Google Meet, Chrome, OBS)`
+                    : `Live feed from ${c.peer_name} on ${c.device || '/dev/video10'} — auto-stops when call ends.`
             );
             this._camStopBtn.visible = true;
+        } else if (slots.length > 0) {
+            this._camStatusPill.set_label(`● ${slots.length} Standby`);
+            this._camStatusPill.set_css_classes(['weave-pill-mint']);
+            this._camStatusSub.set_label(
+                'Virtual cameras are armed with LEDs OFF — join Google Meet, Zoom, or OBS and pick a Weave camera to start automatically.'
+            );
+            this._camStopBtn.visible = false;
         } else {
             this._camStatusPill.set_label('Idle');
             this._camStatusPill.set_css_classes(['weave-pill-muted']);
             this._camStatusSub.set_label(
-                'Use your phone rear lens or another PC webcam as a native /dev/video10 camera in Google Meet, Chrome, Firefox, Zoom & OBS.'
+                'Connect your phone or other Linux PC to auto-arm Weave Phone Camera & Weave Desktop Webcam.'
             );
             this._camStopBtn.visible = false;
         }
 
-        // Populate quick targets for Audio & Camera
+        // Render active/standby virtual camera slots clearly
+        clearBox(this._camSlotsBox);
+        for (const s of slots) {
+            const row = new Gtk.Box({spacing: 10, valign: Gtk.Align.CENTER, css_classes: ['weave-clip-row']});
+            row.append(makeIconTile('camera', s.streaming ? '#FBBF24' : '#2DD4BF', s.streaming ? 'weave-icon-tile-amber' : 'weave-icon-tile-mint', 16));
+            const txt = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 1, hexpand: true});
+            txt.append(new Gtk.Label({label: `${s.label} (${s.device})`, xalign: 0, css_classes: ['weave-nav-label']}));
+            txt.append(new Gtk.Label({label: `Source: ${s.peer_name}`, xalign: 0, css_classes: ['weave-subtle']}));
+            row.append(txt);
+            row.append(makePill(s.streaming ? '● Live' : 'Standby · LED Off', s.streaming ? 'weave-pill-amber' : 'weave-pill-mint'));
+            this._camSlotsBox.append(row);
+        }
+
         clearFlowBox(this._audioTargetsBox);
         clearFlowBox(this._camTargetsBox);
         const onlinePeers = this._devices.filter(d => d.connected && d.trusted);
@@ -2047,13 +2011,60 @@ class WeaveSettingsApp {
 
             this._camTargetsBox.append(new Gtk.FlowBoxChild({
                 can_focus: false,
-                child: makeActionButton('camera', `Use ${dev.device_name}`, () => {
+                child: makeActionButton('camera', `Arm ${dev.device_name}`, () => {
                     this._proxy?.ControlCameraRemote(dev.device_id, 'start', 'rear_wide', false, true, (_r, e) => {
-                        this._toast(e ? `Camera error: ${e.message}` : `Camera started from ${dev.device_name}`);
+                        const camLabel = dev.kind === 'phone' ? 'Weave Phone Camera' : 'Weave Desktop Webcam';
+                        this._toast(e ? `Camera error: ${e.message}` : `${camLabel} ready for Google Meet / OBS`);
                         this._refreshSnapshot();
                     });
                 }),
             }));
+        }
+    }
+
+    _renderClipboardVault() {
+        clearBox(this._clipListBox);
+        if (this._clipboardVault.length === 0) {
+            const empty = new Gtk.Box({
+                orientation: Gtk.Orientation.VERTICAL,
+                spacing: 4,
+                css_classes: ['weave-card'],
+            });
+            empty.append(new Gtk.Label({label: 'Clipboard Vault is Empty', xalign: 0, css_classes: ['weave-card-title']}));
+            empty.append(new Gtk.Label({
+                label: 'Copy text on your phone, CachyOS laptop, or Ubuntu desktop — it will sync here automatically.',
+                xalign: 0,
+                wrap: true,
+                css_classes: ['weave-card-sub'],
+            }));
+            this._clipListBox.append(empty);
+            return;
+        }
+
+        for (const item of this._clipboardVault) {
+            const row = new Gtk.Box({spacing: 12, valign: Gtk.Align.CENTER, css_classes: ['weave-clip-row']});
+            row.append(makeIconTile('clipboard', item.is_otp ? '#2DD4BF' : '#A1A1AA', item.is_otp ? 'weave-icon-tile-mint' : 'weave-icon-tile', 16));
+            const txt = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 2, hexpand: true});
+            const metaRow = new Gtk.Box({spacing: 8});
+            metaRow.append(new Gtk.Label({label: item.from_device || 'Mesh', xalign: 0, css_classes: ['weave-subtle']}));
+            if (item.is_otp)
+                metaRow.append(makePill('2FA OTP · Auto-Clears', 'weave-pill-mint'));
+            txt.append(metaRow);
+            const preview = item.text.length > 140 ? `${item.text.slice(0, 140)}…` : item.text;
+            txt.append(new Gtk.Label({
+                label: preview,
+                xalign: 0,
+                wrap: true,
+                css_classes: ['weave-nav-label'],
+            }));
+            row.append(txt);
+            row.append(makeActionButton('copy', 'Copy', () => {
+                const display = Gdk.Display.get_default();
+                display?.get_clipboard()?.set(item.text);
+                this._proxy?.PushClipboardRemote(item.text, () => {});
+                this._toast('Copied to clipboard & synced to mesh');
+            }));
+            this._clipListBox.append(row);
         }
     }
 
@@ -2076,7 +2087,7 @@ class WeaveSettingsApp {
                 btn.remove_css_class('selected-monitor');
         }
         const dirWord = edge === 'top' ? 'UP' : edge === 'bottom' ? 'DOWN' : edge === 'left' ? 'LEFT' : 'RIGHT';
-        this._layoutHint.set_label(`Selected: Glide mouse ${dirWord} off this screen to control your other PC (ScrollLock returns immediately).`);
+        this._layoutHint.set_label(`Selected: Glide mouse ${dirWord} off this screen to reach your other PC (ScrollLock returns immediately).`);
         this._updatingEdgeUi = false;
 
         if (save && this._settings && this._proxy) {

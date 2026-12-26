@@ -199,6 +199,31 @@ pub async fn apply_linux_update(repo: &str) -> Result<String> {
             .await;
     }
 
+    // Update Weave Tri-Mesh Knot scalable icons + desktop launcher entry
+    let icons_src = extract_dir.join("icons");
+    if icons_src.is_dir() {
+        let icon_dst = home.join(".local/share/icons/hicolor/scalable/apps");
+        copy_dir_files(&icons_src, &icon_dst).await;
+    }
+    let desktop_src = extract_dir.join("applications/org.weave.Settings.desktop");
+    if desktop_src.is_file() {
+        let apps_dir = home.join(".local/share/applications");
+        let _ = tokio::fs::create_dir_all(&apps_dir).await;
+        let _ = tokio::fs::copy(&desktop_src, apps_dir.join("org.weave.Settings.desktop")).await;
+    }
+    let cam_script_src = extract_dir.join("scripts/setup-camera-module.sh");
+    if cam_script_src.is_file() {
+        let scripts_dir = home.join(".local/share/weave");
+        let _ = tokio::fs::create_dir_all(&scripts_dir).await;
+        let dst = scripts_dir.join("setup-camera-module.sh");
+        let _ = tokio::fs::copy(&cam_script_src, &dst).await;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
     // Ensure user-level systemd service override points to ~/.local/bin/weaved
     // (critical on Ubuntu `.deb` installs so future auto-updates run with zero sudo!)
     if let Some(cfg_dir) = dirs::config_dir() {

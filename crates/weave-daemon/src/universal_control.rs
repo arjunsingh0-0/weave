@@ -18,9 +18,51 @@ use zbus::zvariant::{ObjectPath, OwnedFd, OwnedObjectPath, OwnedValue, Value};
 const PORTAL_BUS: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const PORTAL_RD_IFACE: &str = "org.freedesktop.portal.RemoteDesktop";
+const PORTAL_SC_IFACE: &str = "org.freedesktop.portal.ScreenCast";
 const PORTAL_IC_IFACE: &str = "org.freedesktop.portal.InputCapture";
 const PORTAL_REQ_IFACE: &str = "org.freedesktop.portal.Request";
 const PORTAL_SESSION_IFACE: &str = "org.freedesktop.portal.Session";
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct PortalTokens {
+    #[serde(default)]
+    remote_desktop: Option<String>,
+    #[serde(default)]
+    input_capture: Option<String>,
+}
+
+fn portal_tokens_path() -> Option<std::path::PathBuf> {
+    dirs::config_dir().map(|d| d.join("weave").join("portal_tokens.json"))
+}
+
+fn load_portal_tokens() -> PortalTokens {
+    let Some(p) = portal_tokens_path() else {
+        return PortalTokens::default();
+    };
+    std::fs::read_to_string(p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_portal_tokens(tokens: &PortalTokens) {
+    let Some(p) = portal_tokens_path() else {
+        return;
+    };
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(tokens) {
+        let _ = std::fs::write(p, json);
+    }
+}
+
+fn extract_restore_token(results: &HashMap<String, OwnedValue>) -> Option<String> {
+    results
+        .get("restore_token")
+        .and_then(|v| String::try_from(v.clone()).ok())
+        .filter(|s| !s.is_empty())
+}
 
 // Linux evdev keycodes for emergency cursor release
 const KEY_ESC: u32 = 1;
@@ -268,7 +310,9 @@ impl UniversalControlEngine {
             .build()
             .await?;
 
-        // 1. CreateSession
+        // 1. CreateSession (pass persist_mode=2 + saved restore_token when supported so KDE/GNOME
+        // remembers approval and stops showing the "Allow" dialog every time!)
+        let mut tokens = load_portal_tokens();
         let req_tok = format!("weave_ic_cs_{}", Uuid::new_v4().simple());
         let sess_tok = format!("weave_ic_sess_{}", Uuid::new_v4().simple());
         let mut resp1 = subscribe_portal_request(&conn, &req_tok).await?;
@@ -277,13 +321,27 @@ impl UniversalControlEngine {
         opts.insert("handle_token", Value::from(req_tok.as_str()));
         opts.insert("session_handle_token", Value::from(sess_tok.as_str()));
         opts.insert("capabilities", Value::from(3u32));
+        opts.insert("persist_mode", Value::from(2u32));
+        if let Some(ref rt) = tokens.input_capture {
+            opts.insert("restore_token", Value::from(rt.as_str()));
+        }
 
         let _req_path: OwnedObjectPath = proxy.call("CreateSession", &("", opts)).await?;
         let (code, results) = recv_portal_response(&mut resp1).await?;
         if code != 0 {
+            if tokens.input_capture.is_some() {
+                // Stale restore token — clear and let user re-authorize cleanly once
+                tokens.input_capture = None;
+                save_portal_tokens(&tokens);
+            }
             return Err(anyhow!(
                 "InputCapture permission declined or unavailable (code {code})"
             ));
+        }
+        if let Some(new_tok) = extract_restore_token(&results) {
+            tokens.input_capture = Some(new_tok);
+            save_portal_tokens(&tokens);
+            info!("Saved persistent InputCapture restore_token (no more repeated Allow dialogs!)");
         }
         let session_path = extract_session_path(&results)?;
         info!("InputCapture session created: {session_path}");
@@ -606,6 +664,8 @@ impl UniversalControlEngine {
             .build()
             .await?;
 
+        let mut tokens = load_portal_tokens();
+
         // 1. CreateSession
         let req_tok = format!("weave_rd_cs_{}", Uuid::new_v4().simple());
         let sess_tok = format!("weave_rd_sess_{}", Uuid::new_v4().simple());
@@ -621,13 +681,16 @@ impl UniversalControlEngine {
         }
         let session_path = extract_session_path(&results)?;
 
-        // 2. SelectDevices
+        // 2. SelectDevices (persist_mode=2 + saved restore_token so Ubuntu/KDE NEVER asks again!)
         let req_tok2 = format!("weave_rd_sd_{}", Uuid::new_v4().simple());
         let mut resp2 = subscribe_portal_request(&conn, &req_tok2).await?;
         let mut opts2: HashMap<&str, Value<'_>> = HashMap::new();
         opts2.insert("handle_token", Value::from(req_tok2.as_str()));
         opts2.insert("types", Value::from(3u32));
         opts2.insert("persist_mode", Value::from(2u32));
+        if let Some(ref rt) = tokens.remote_desktop {
+            opts2.insert("restore_token", Value::from(rt.as_str()));
+        }
 
         let _req_path2: OwnedObjectPath = rd_proxy
             .call("SelectDevices", &(ObjectPath::from(session_path.clone()), opts2))
@@ -637,7 +700,44 @@ impl UniversalControlEngine {
             return Err(anyhow!("RemoteDesktop SelectDevices failed (code {code2})"));
         }
 
-        // 3. Start
+        // 2b. Optional ScreenCast.SelectSources on the SAME session to unlock exact-pixel
+        // `NotifyPointerMotionAbsolute` + true Wayland monitor dimensions (eliminates cursor drift!)
+        let mut screencast_attached = false;
+        if let Ok(sc_proxy) = zbus::proxy::Builder::<zbus::Proxy<'static>>::new(&conn)
+            .destination(PORTAL_BUS)
+            .and_then(|b| b.path(PORTAL_PATH))
+            .and_then(|b| b.interface(PORTAL_SC_IFACE))
+            .map(|b| b.cache_properties(CacheProperties::No))
+        {
+            if let Ok(sc_proxy) = sc_proxy.build().await {
+                let req_sc = format!("weave_sc_ss_{}", Uuid::new_v4().simple());
+                if let Ok(mut resp_sc) = subscribe_portal_request(&conn, &req_sc).await {
+                    let mut sc_opts: HashMap<&str, Value<'_>> = HashMap::new();
+                    sc_opts.insert("handle_token", Value::from(req_sc.as_str()));
+                    sc_opts.insert("types", Value::from(1u32)); // MONITOR
+                    sc_opts.insert("multiple", Value::from(false));
+                    sc_opts.insert("cursor_mode", Value::from(2u32)); // Embedded
+                    sc_opts.insert("persist_mode", Value::from(2u32));
+                    if let Some(ref rt) = tokens.remote_desktop {
+                        sc_opts.insert("restore_token", Value::from(rt.as_str()));
+                    }
+                    if sc_proxy
+                        .call::<_, _, OwnedObjectPath>(
+                            "SelectSources",
+                            &(ObjectPath::from(session_path.clone()), sc_opts),
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        if let Ok((0, _)) = recv_portal_response(&mut resp_sc).await {
+                            screencast_attached = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Start (extract & persist restore_token + exact monitor stream_id & size!)
         let req_tok3 = format!("weave_rd_st_{}", Uuid::new_v4().simple());
         let mut resp3 = subscribe_portal_request(&conn, &req_tok3).await?;
         let mut opts3: HashMap<&str, Value<'_>> = HashMap::new();
@@ -646,18 +746,42 @@ impl UniversalControlEngine {
         let _req_path3: OwnedObjectPath = rd_proxy
             .call("Start", &(ObjectPath::from(session_path.clone()), "", opts3))
             .await?;
-        let (code3, _) = recv_portal_response(&mut resp3).await?;
+        let (code3, res3) = recv_portal_response(&mut resp3).await?;
         if code3 != 0 {
+            if tokens.remote_desktop.is_some() {
+                tokens.remote_desktop = None;
+                save_portal_tokens(&tokens);
+            }
             return Err(anyhow!("RemoteDesktop permission declined by user (code {code3})"));
         }
 
-        let (sw, sh) = detect_primary_screen_size().await;
+        if let Some(new_tok) = extract_restore_token(&res3) {
+            tokens.remote_desktop = Some(new_tok);
+            save_portal_tokens(&tokens);
+            info!("Saved persistent RemoteDesktop restore_token (auto-approved on future connections!)");
+        }
+
+        let stream_info = if screencast_attached {
+            extract_screencast_stream(&res3)
+        } else {
+            None
+        };
+
+        let (abs_stream_id, sw, sh) = if let Some((sid, w, h)) = stream_info {
+            (Some(sid), w, h)
+        } else {
+            let (fw, fh) = detect_primary_screen_size().await;
+            (None, fw, fh)
+        };
+
         let norm_edge = if return_edge.is_empty() {
             "bottom".to_string()
         } else {
             return_edge
         };
-        info!("Deskflow RemoteDesktop client ready ({sw:.0}x{sh:.0}, return_edge={norm_edge}, cached proxy)");
+        info!(
+            "Deskflow RemoteDesktop client ready ({sw:.0}x{sh:.0}, return_edge={norm_edge}, absolute_stream={abs_stream_id:?})"
+        );
 
         let in_control = Arc::new(AtomicBool::new(false));
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<ClientCmd>(64);
@@ -668,6 +792,9 @@ impl UniversalControlEngine {
             let mut cur_edge = worker_edge;
             let mut cx = sw / 2.0;
             let mut cy = sh / 2.0;
+            // Requires a deliberate 28px push past the true monitor edge so touching the bottom
+            // dock/panel NEVER accidentally snaps back to the laptop!
+            let mut edge_overshoot: f64 = 0.0;
             let mut pressed_keys: HashSet<u32> = HashSet::new();
             let mut pressed_buttons: HashSet<u32> = HashSet::new();
             let sp = ObjectPath::from(session_path.clone());
@@ -680,6 +807,7 @@ impl UniversalControlEngine {
                     }
                     ClientCmd::ReleaseAllInputs => {
                         worker_in_ctrl.store(false, Ordering::SeqCst);
+                        edge_overshoot = 0.0;
                         release_all_held(&rd_proxy, &sp, &mut pressed_keys, &mut pressed_buttons).await;
                     }
                     ClientCmd::Enter { edge, pos_norm } => {
@@ -687,27 +815,40 @@ impl UniversalControlEngine {
                             cur_edge = edge;
                         }
                         let norm = pos_norm.clamp(0.05, 0.95);
+                        edge_overshoot = 0.0;
                         match cur_edge.as_str() {
                             "top" => {
                                 cx = norm * sw;
-                                cy = 16.0;
+                                cy = 12.0;
                             }
                             "bottom" => {
                                 cx = norm * sw;
-                                cy = sh - 16.0;
+                                cy = sh - 12.0;
                             }
                             "left" => {
-                                cx = 16.0;
+                                cx = 12.0;
                                 cy = norm * sh;
                             }
                             "right" => {
-                                cx = sw - 16.0;
+                                cx = sw - 12.0;
                                 cy = norm * sh;
                             }
                             _ => {
                                 cx = sw / 2.0;
                                 cy = sh / 2.0;
                             }
+                        }
+                        // Warp the REAL Wayland cursor to the exact physical entry coordinate!
+                        if let Some(sid) = abs_stream_id {
+                            let empty: HashMap<&str, Value<'_>> = HashMap::new();
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(200),
+                                rd_proxy.call_method(
+                                    "NotifyPointerMotionAbsolute",
+                                    &(sp.clone(), empty, sid, cx, cy),
+                                ),
+                            )
+                            .await;
                         }
                         worker_in_ctrl.store(true, Ordering::SeqCst);
                         // Acknowledge immediately so Server's anti-freeze watchdog knows Client is live!
@@ -751,24 +892,50 @@ impl UniversalControlEngine {
                                     }
                                 }
 
-                                let _ = tokio::time::timeout(
-                                    Duration::from_millis(200),
-                                    rd_proxy.call_method("NotifyPointerMotion", &(sp.clone(), empty.clone(), dx, dy)),
-                                )
-                                .await;
+                                let raw_x = cx + dx;
+                                let raw_y = cy + dy;
+                                cx = raw_x.clamp(0.0, (sw - 1.0).max(1.0));
+                                cy = raw_y.clamp(0.0, (sh - 1.0).max(1.0));
+
+                                if let Some(sid) = abs_stream_id {
+                                    // Ground-truth absolute positioning: ZERO drift, 100% locked to visible cursor!
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_millis(200),
+                                        rd_proxy.call_method(
+                                            "NotifyPointerMotionAbsolute",
+                                            &(sp.clone(), empty.clone(), sid, cx, cy),
+                                        ),
+                                    )
+                                    .await;
+                                } else {
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_millis(200),
+                                        rd_proxy.call_method(
+                                            "NotifyPointerMotion",
+                                            &(sp.clone(), empty.clone(), dx, dy),
+                                        ),
+                                    )
+                                    .await;
+                                }
 
                                 if worker_in_ctrl.load(Ordering::Relaxed) {
-                                    cx = (cx + dx).clamp(-20.0, sw + 20.0);
-                                    cy = (cy + dy).clamp(-20.0, sh + 20.0);
-
-                                    let crossed = match cur_edge.as_str() {
-                                        "bottom" => cy > sh + 8.0,
-                                        "top" => cy < -8.0,
-                                        "left" => cx < -8.0,
-                                        "right" => cx > sw + 8.0,
-                                        _ => false,
+                                    // Accumulate overshoot ONLY while genuinely pressing past the true edge
+                                    let past = match cur_edge.as_str() {
+                                        "bottom" => if raw_y > sh - 1.0 && dy > 0.0 { raw_y - (sh - 1.0) } else { 0.0 },
+                                        "top" => if raw_y < 0.0 && dy < 0.0 { -raw_y } else { 0.0 },
+                                        "left" => if raw_x < 0.0 && dx < 0.0 { -raw_x } else { 0.0 },
+                                        "right" => if raw_x > sw - 1.0 && dx > 0.0 { raw_x - (sw - 1.0) } else { 0.0 },
+                                        _ => 0.0,
                                     };
-                                    if crossed {
+                                    if past > 0.0 {
+                                        edge_overshoot += past;
+                                    } else {
+                                        edge_overshoot = 0.0;
+                                    }
+
+                                    let threshold = if abs_stream_id.is_some() { 26.0 } else { 44.0 };
+                                    if edge_overshoot >= threshold {
+                                        edge_overshoot = 0.0;
                                         worker_in_ctrl.store(false, Ordering::SeqCst);
                                         release_all_held(&rd_proxy, &sp, &mut pressed_keys, &mut pressed_buttons).await;
                                         let pos_norm = match cur_edge.as_str() {
@@ -1263,7 +1430,48 @@ fn return_cursor_pos(b: ScreenRect, edge: &str, pos_norm: f64) -> (f64, f64) {
     }
 }
 
+fn extract_screencast_stream(map: &HashMap<String, OwnedValue>) -> Option<(u32, f64, f64)> {
+    let val = map.get("streams")?;
+    let streams: Vec<(u32, HashMap<String, OwnedValue>)> = val.clone().try_into().ok()?;
+    let (stream_id, props) = streams.into_iter().next()?;
+    let (w, h) = props
+        .get("size")
+        .and_then(|v| <(i32, i32)>::try_from(v.clone()).ok())
+        .map(|(w, h)| (w as f64, h as f64))
+        .unwrap_or((1920.0, 1080.0));
+    if w >= 640.0 && h >= 480.0 {
+        Some((stream_id, w, h))
+    } else {
+        Some((stream_id, 1920.0, 1080.0))
+    }
+}
+
 async fn detect_primary_screen_size() -> (f64, f64) {
+    // 1. Try KDE Plasma kscreen-doctor (Wayland logical resolution)
+    if let Ok(out) = tokio::process::Command::new("kscreen-doctor")
+        .arg("-j")
+        .output()
+        .await
+    {
+        if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+            if let Some(outputs) = json.get("outputs").and_then(|o| o.as_array()) {
+                for o in outputs {
+                    if o.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        if let (Some(w), Some(h)) = (
+                            o.pointer("/size/width").and_then(|v| v.as_f64()),
+                            o.pointer("/size/height").and_then(|v| v.as_f64()),
+                        ) {
+                            let scale = o.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0).max(0.5);
+                            if w >= 800.0 && h >= 600.0 {
+                                return ((w / scale).round(), (h / scale).round());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 2. Try xrandr (GNOME XWayland / X11 fallback)
     if let Ok(out) = tokio::process::Command::new("xrandr")
         .arg("--current")
         .output()

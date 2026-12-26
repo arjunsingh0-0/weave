@@ -28,13 +28,17 @@ jobs:
 
       - name: Package universal Linux update tarball (for auto-updater)
         run: |
-          mkdir -p stage/bin stage/gnome-extension stage/kde-plasmoid
+          mkdir -p stage/bin stage/gnome-extension stage/kde-plasmoid stage/icons stage/applications stage/scripts
           install -m 755 target/release/weaved stage/bin/weaved
           install -m 755 target/release/weave stage/bin/weave
           install -m 755 apps/weave-settings/weave-settings stage/bin/weave-settings
           install -m 755 apps/weave-control/weave-control stage/bin/weave-control
           cp -r gnome-extension/weave@weave.local stage/gnome-extension/
           cp -r kde-plasmoid/org.weave.plasma stage/kde-plasmoid/
+          install -m 644 assets/icons/org.weave.svg stage/icons/org.weave.svg
+          install -m 644 assets/icons/org.weave-symbolic.svg stage/icons/org.weave-symbolic.svg
+          install -m 644 apps/weave-settings/org.weave.Settings.desktop stage/applications/org.weave.Settings.desktop
+          install -m 755 packaging/setup-camera-module.sh stage/scripts/setup-camera-module.sh
           mkdir -p dist
           tar -C stage -czf "dist/weave-linux-x86_64.tar.gz" .
 

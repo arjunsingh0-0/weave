@@ -1,38 +1,40 @@
 #!/usr/bin/env bash
-# One-time setup to enable the Linux kernel v4l2loopback virtual camera ("Weave Phone Camera")
+# One-time setup to enable dual Linux kernel v4l2loopback virtual cameras:
+#   /dev/video10 -> "Weave Phone Camera"    (Android Phone)
+#   /dev/video11 -> "Weave Desktop Webcam"  (Remote Linux PC)
 # Usage:
-#   sudo ./packaging/setup-camera-module.sh        # Full HD 1920x1080 @ 30fps (Recommended)
-#   sudo ./packaging/setup-camera-module.sh 4k     # True 4K UHD 3840x2160 @ 24fps
+#   sudo ./packaging/setup-camera-module.sh
 set -euo pipefail
 
 if [ "$(id -u)" -ne 0 ]; then
-  echo "Please run with sudo: sudo $0 [1080p|4k]"
+  echo "Please run with sudo: sudo $0"
   exit 1
 fi
 
-MODE="${1:-1080p}"
-if [ "$MODE" = "4k" ] || [ "$MODE" = "4K" ]; then
-  RES="3840x2160"
-  FPS="24"
-else
-  RES="1920x1080"
-  FPS="30"
-fi
-
-echo "▶ Configuring persistent v4l2loopback module ('Weave Phone Camera' on /dev/video10 @ ${RES} ${FPS}fps)..."
+echo "▶ Configuring persistent dual v4l2loopback virtual cameras..."
 cat > /etc/modules-load.d/weave-camera.conf <<'EOF'
 v4l2loopback
 EOF
 
 cat > /etc/modprobe.d/weave-camera.conf <<'EOF'
-options v4l2loopback devices=1 video_nr=10 card_label="Weave Phone Camera" exclusive_caps=1
+options v4l2loopback devices=2 video_nr=10,11 card_label="Weave Phone Camera,Weave Desktop Webcam" exclusive_caps=1,1
 EOF
 
+# Stop any running weaved ffmpeg writers briefly if possible (non-fatal)
+pkill -f "v4l2 /dev/video1" 2>/dev/null || true
+sleep 0.2
+
 modprobe -r v4l2loopback 2>/dev/null || true
-modprobe v4l2loopback devices=1 video_nr=10 card_label="Weave Phone Camera" exclusive_caps=1
+modprobe v4l2loopback devices=2 video_nr=10,11 card_label="Weave Phone Camera,Weave Desktop Webcam" exclusive_caps=1,1
 sleep 0.3
 
-# Ensure format is unlocked until Weave's live ffmpeg writer opens /dev/video10
-v4l2-ctl -d /dev/video10 -c keep_format=0 -c sustain_framerate=1 || true
+for dev in /dev/video10 /dev/video11; do
+  if [ -e "$dev" ]; then
+    v4l2-ctl -d "$dev" -c keep_format=0 -c sustain_framerate=1 || true
+  fi
+done
 
-echo "✓ Weave Phone Camera ready on /dev/video10 (exclusive_caps=1 for Chrome, Firefox/Zen, Google Meet, Zoom & OBS)!"
+echo "✓ Virtual cameras ready:"
+echo "  • /dev/video10 → Weave Phone Camera"
+echo "  • /dev/video11 → Weave Desktop Webcam"
+echo "  (On-demand auto-start/stop: cameras stay OFF until Google Meet / Chrome / OBS opens them!)"
