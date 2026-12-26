@@ -70,6 +70,7 @@ class WeaveSettingsApp {
             return;
         }
 
+        this._switches = {};
         this._toastOverlay = new Adw.ToastOverlay();
         const toolbarView = new Adw.ToolbarView();
 
@@ -280,17 +281,16 @@ class WeaveSettingsApp {
             title: 'Continuity Features',
             description: 'All toggles apply instantaneously across KDE Plasma, GNOME Shell, and your trusted mesh',
         });
-        this._switches = {};
         const defs = [
-            ['clipboard_sync', 'Universal Clipboard', 'Sync text, screenshots, and 2FA codes across Phone, CachyOS (KDE) & Ubuntu (GNOME)'],
+            ['clipboard_sync', 'Universal Clipboard', 'Sync text, screenshots, and 2FA codes across Phone, CachyOS (KDE) and Ubuntu (GNOME)'],
             ['airdrop_auto_accept', 'Auto-Accept AirDrop from Trusted Devices', 'Save incoming files directly to ~/Downloads/Weave without prompting'],
-            ['handoff_sync', 'App Handoff', 'Show active peer tabs & activities in Plasma notifications & GNOME Top Bar for 1-click resume'],
+            ['handoff_sync', 'App Handoff', 'Show active peer tabs and activities in Plasma notifications and GNOME Top Bar'],
             ['focus_sync', 'Two-Way Focus / Do Not Disturb Sync', 'Mirror Do Not Disturb state automatically across all paired devices'],
             ['notifications_sync', 'Unified Notifications & Inline Reply', 'Receive phone notifications and reply inline from Linux'],
-            ['calls_audio', 'Native Calls & PipeWire Audio', 'Answer phone calls on Linux with MPRIS media pause & headset routing'],
+            ['calls_audio', 'Native Calls & PipeWire Audio', 'Answer phone calls on Linux with MPRIS media pause and headset routing'],
             ['continuity_camera', 'Continuity Camera & Mic', 'Mount phone rear camera as a native virtual webcam (1080p/4K, auto-rotates upright)'],
             ['instant_hotspot', 'Instant Hotspot & Routerless P2P', 'Wake phone hotspot or direct Wi-Fi P2P link'],
-            ['proximity_unlock', 'Proximity Auto-Unlock & Walk-Away Lock', 'BLE RSSI & cryptographic proximity verification for KDE & GNOME lock screens'],
+            ['proximity_unlock', 'Proximity Auto-Unlock & Walk-Away Lock', 'BLE RSSI and cryptographic proximity verification for KDE and GNOME lock screens'],
         ];
 
         for (const [key, title, subtitle] of defs) {

@@ -147,7 +147,7 @@ class WeaveService : Service() {
             it.startAdvertising(key)
         }
         fileServer = WeaveFileServer(applicationContext).also { it.start() }
-        audioRelay = WeaveAudioRelay()
+        audioRelay = WeaveAudioRelay(applicationContext)
         runCatching {
             val cm = getSystemService(ClipboardManager::class.java)
             val listener = ClipboardManager.OnPrimaryClipChangedListener {

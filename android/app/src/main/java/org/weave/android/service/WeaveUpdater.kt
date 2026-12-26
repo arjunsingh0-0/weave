@@ -58,8 +58,11 @@ object WeaveUpdater {
                 }
             }
             if (tag.isEmpty() || apkUrl.isNullOrEmpty()) return null
-            val installedTag = prefs.getString("installed_release_tag", "v0.1.0") ?: "v0.1.0"
-            if (tag == installedTag) return null
+            val installedVer = runCatching {
+                context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "0.1.0"
+            }.getOrDefault("0.1.0").trimStart('v')
+            val latestVer = tag.trimStart('v')
+            if (!isNewerVersion(latestVer, installedVer)) return null
             AndroidUpdateInfo(latestTag = tag, apkUrl = apkUrl, releaseUrl = htmlUrl)
         } catch (e: Exception) {
             Log.d("WeaveUpdater", "Update check failed: ${e.message}")
@@ -87,11 +90,6 @@ object WeaveUpdater {
             }
             conn.disconnect()
 
-            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .edit()
-                .putString("installed_release_tag", info.latestTag)
-                .apply()
-
             val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
             val installIntent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(uri, "application/vnd.android.package-archive")
@@ -103,5 +101,17 @@ object WeaveUpdater {
             Log.e("WeaveUpdater", "APK download/install failed", e)
             false
         }
+    }
+
+    private fun isNewerVersion(latest: String, current: String): Boolean {
+        val l = latest.split('.').map { it.takeWhile(Char::isDigit).toIntOrNull() ?: 0 }
+        val c = current.split('.').map { it.takeWhile(Char::isDigit).toIntOrNull() ?: 0 }
+        val maxLen = maxOf(l.size, c.size)
+        for (i in 0 until maxLen) {
+            val lv = l.getOrElse(i) { 0 }
+            val cv = c.getOrElse(i) { 0 }
+            if (lv != cv) return lv > cv
+        }
+        return false
     }
 }

@@ -13,8 +13,8 @@ android {
         applicationId = "org.weave.android"
         minSdk = 29
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = (project.findProperty("weaveVersionCode") as String?)?.toIntOrNull() ?: 1
+        versionName = (project.findProperty("weaveVersionName") as String?) ?: "0.1.0"
     }
 
     buildTypes {

@@ -12,8 +12,9 @@ use tracing::{info, warn};
 
 pub const AUDIO_RELAY_UDP_PORT: u16 = 42423;
 pub const AUDIO_MAGIC: &[u8; 4] = b"WVAU";
-/// 5ms of 48kHz stereo s16le PCM = 960 bytes (+ 12B header = 972B < 1472B MTU -> zero IP fragmentation!)
-pub const PCM_PACKET_BYTES: usize = 960;
+/// 7ms of 48kHz stereo s16le PCM = 1344 bytes (+ 12B header = 1356B < 1472B MTU -> zero IP fragmentation,
+/// ~30% fewer UDP packets/sec over Wi-Fi than 5ms frames!)
+pub const PCM_PACKET_BYTES: usize = 1344;
 const VIRTUAL_SINK_NAME: &str = "weave_audio_relay";
 
 pub fn token_tag4(token: &str) -> [u8; 4] {
@@ -170,7 +171,7 @@ impl AudioRelayEngine {
             "--rate=48000",
             "--channels=2",
             "--format=s16",
-            "--latency=15ms",
+            "--latency=25ms",
         ]);
         if null_sink_module_id.is_some() {
             // Capture the virtual sink's monitor directly -> laptop volume keys & slider scale PCM in real time!
@@ -296,7 +297,7 @@ impl AudioRelayEngine {
                 "--rate=48000",
                 "--channels=2",
                 "--format=s16",
-                "--latency=20ms",
+                "--latency=60ms",
                 "-P",
                 &props,
                 "-",
@@ -315,13 +316,26 @@ impl AudioRelayEngine {
         let expected_tag = token_tag4(token);
         let task = tokio::spawn(async move {
             let mut buf = [0u8; 4096];
+            let mut prebuf: Vec<u8> = Vec::with_capacity(16 * 1024);
+            let mut primed = false;
+            // ~42ms jitter pre-buffer (8064 bytes @ 48kHz stereo s16le) eliminates Wi-Fi burst stutters
+            const PRIME_BYTES: usize = 8064;
             loop {
                 match udp.recv(&mut buf).await {
                     Ok(n) if n > 12 => {
                         if &buf[0..4] != AUDIO_MAGIC || &buf[4..8] != &expected_tag {
                             continue;
                         }
-                        if stdin.write_all(&buf[12..n]).await.is_err() {
+                        if !primed {
+                            prebuf.extend_from_slice(&buf[12..n]);
+                            if prebuf.len() >= PRIME_BYTES {
+                                primed = true;
+                                if stdin.write_all(&prebuf).await.is_err() {
+                                    break;
+                                }
+                                prebuf.clear();
+                            }
+                        } else if stdin.write_all(&buf[12..n]).await.is_err() {
                             break;
                         }
                     }

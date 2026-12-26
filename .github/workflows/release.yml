@@ -59,9 +59,23 @@ jobs:
         with:
           gradle-version: "8.9"
 
+      - name: Restore consistent Android signing keystore
+        if: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 != '' }}
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 }}
+        run: |
+          mkdir -p "$HOME/.android"
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$HOME/.android/debug.keystore"
+
       - name: Assemble Android APK
         working-directory: android
-        run: gradle assembleDebug
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER_NAME="${GITHUB_REF_NAME#v}"
+          else
+            VER_NAME="0.1.${GITHUB_RUN_NUMBER}"
+          fi
+          gradle assembleDebug -PweaveVersionCode="${GITHUB_RUN_NUMBER}" -PweaveVersionName="${VER_NAME}"
 
       - name: Stage APK
         run: |
