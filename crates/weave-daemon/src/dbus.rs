@@ -305,6 +305,31 @@ impl WeaveDbusService {
         self.core.audio_relay_status_json().await
     }
 
+    async fn stop_camera(&self) -> zbus::fdo::Result<bool> {
+        self.core.stop_all_camera().await;
+        Ok(true)
+    }
+
+    async fn get_camera_status(&self) -> String {
+        self.core.camera_status_json().await
+    }
+
+    async fn start_deskflow(&self, device_id: &str, edge: &str) -> zbus::fdo::Result<String> {
+        self.core
+            .start_deskflow_server(device_id, edge)
+            .await
+            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn stop_deskflow(&self) -> zbus::fdo::Result<bool> {
+        self.core.stop_deskflow().await;
+        Ok(true)
+    }
+
+    async fn get_deskflow_status(&self) -> String {
+        self.core.deskflow_status_json().await
+    }
+
     async fn start_universal_control(&self, device_id: &str) -> zbus::fdo::Result<bool> {
         self.core
             .start_universal_control(device_id)

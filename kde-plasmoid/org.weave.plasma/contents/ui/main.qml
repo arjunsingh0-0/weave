@@ -12,6 +12,8 @@ PlasmoidItem {
 
     property var devices: []
     property var audioStatus: ({ active: false, peer_id: "", peer_name: "", direction: "", mode: "exclusive", volume_percent: 100 })
+    property var cameraStatus: ({ active: false, peer_id: "", peer_name: "", direction: "" })
+    property var deskflowStatus: ({ active: false, role: "off", peer_id: "", peer_name: "", edge: "", capturing: false })
     property string selectedAudioMode: "exclusive"
     property bool daemonOnline: false
     property int connectedCount: {
@@ -48,6 +50,8 @@ PlasmoidItem {
     function refreshAll() {
         runCmd("qdbus6 org.weave.Daemon1 /org/weave/Daemon1 org.weave.Daemon1.ListDevices");
         runCmd("qdbus6 org.weave.Daemon1 /org/weave/Daemon1 org.weave.Daemon1.GetAudioRelayStatus");
+        runCmd("qdbus6 org.weave.Daemon1 /org/weave/Daemon1 org.weave.Daemon1.GetCameraStatus");
+        runCmd("qdbus6 org.weave.Daemon1 /org/weave/Daemon1 org.weave.Daemon1.GetDeskflowStatus");
     }
 
     function startAudioWithMode(deviceId, mode) {
@@ -80,6 +84,18 @@ PlasmoidItem {
                         if (root.audioStatus.mode && root.audioStatus.mode.length > 0) {
                             root.selectedAudioMode = root.audioStatus.mode;
                         }
+                    } catch (e) {}
+                }
+            } else if (sourceName.indexOf("GetCameraStatus") !== -1) {
+                if (exitCode === 0 && out.length > 0) {
+                    try {
+                        root.cameraStatus = JSON.parse(out);
+                    } catch (e) {}
+                }
+            } else if (sourceName.indexOf("GetDeskflowStatus") !== -1) {
+                if (exitCode === 0 && out.length > 0) {
+                    try {
+                        root.deskflowStatus = JSON.parse(out);
                     } catch (e) {}
                 }
             } else if (sourceName.indexOf("SetAudioRelayVolume") === -1) {
@@ -310,6 +326,104 @@ PlasmoidItem {
                     }
                 }
 
+                // Active Camera / Webcam Banner with 1-click Stop button
+                Rectangle {
+                    visible: root.cameraStatus.active
+                    Layout.fillWidth: true
+                    Layout.margins: Kirigami.Units.smallSpacing
+                    implicitHeight: camBannerRow.implicitHeight + Kirigami.Units.largeSpacing
+                    radius: Kirigami.Units.cornerRadius
+                    color: Qt.rgba(Kirigami.Theme.positiveTextColor.r, Kirigami.Theme.positiveTextColor.g, Kirigami.Theme.positiveTextColor.b, 0.18)
+                    border.color: Kirigami.Theme.positiveTextColor
+                    border.width: 1
+
+                    RowLayout {
+                        id: camBannerRow
+                        anchors.fill: parent
+                        anchors.margins: Kirigami.Units.smallSpacing
+                        spacing: Kirigami.Units.smallSpacing
+
+                        Kirigami.Icon {
+                            source: "camera-web-symbolic"
+                            Layout.preferredWidth: Kirigami.Units.iconSizes.smallMedium
+                            Layout.preferredHeight: Kirigami.Units.iconSizes.smallMedium
+                        }
+
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 0
+                            PlasmaComponents.Label {
+                                font.bold: true
+                                text: "Camera / Webcam Live"
+                            }
+                            PlasmaComponents.Label {
+                                font.pointSize: Kirigami.Theme.smallFont.pointSize
+                                opacity: 0.85
+                                elide: Text.ElideRight
+                                Layout.fillWidth: true
+                                text: root.cameraStatus.direction === "sending"
+                                    ? ("Sharing webcam → " + root.cameraStatus.peer_name)
+                                    : ("Live from " + root.cameraStatus.peer_name + " (/dev/video10)")
+                            }
+                        }
+
+                        PlasmaComponents.Button {
+                            text: "Stop"
+                            icon.name: "media-playback-stop-symbolic"
+                            onClicked: root.runCmd("qdbus6 org.weave.Daemon1 /org/weave/Daemon1 org.weave.Daemon1.StopCamera")
+                        }
+                    }
+                }
+
+                // Active Deskflow Mouse & Keyboard Banner
+                Rectangle {
+                    visible: root.deskflowStatus.active
+                    Layout.fillWidth: true
+                    Layout.margins: Kirigami.Units.smallSpacing
+                    implicitHeight: dfBannerRow.implicitHeight + Kirigami.Units.largeSpacing
+                    radius: Kirigami.Units.cornerRadius
+                    color: Qt.rgba(Kirigami.Theme.highlightColor.r, Kirigami.Theme.highlightColor.g, Kirigami.Theme.highlightColor.b, 0.16)
+                    border.color: Kirigami.Theme.highlightColor
+                    border.width: 1
+
+                    RowLayout {
+                        id: dfBannerRow
+                        anchors.fill: parent
+                        anchors.margins: Kirigami.Units.smallSpacing
+                        spacing: Kirigami.Units.smallSpacing
+
+                        Kirigami.Icon {
+                            source: "input-mouse-symbolic"
+                            Layout.preferredWidth: Kirigami.Units.iconSizes.smallMedium
+                            Layout.preferredHeight: Kirigami.Units.iconSizes.smallMedium
+                        }
+
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 0
+                            PlasmaComponents.Label {
+                                font.bold: true
+                                text: "Deskflow Mouse & KB Active"
+                            }
+                            PlasmaComponents.Label {
+                                font.pointSize: Kirigami.Theme.smallFont.pointSize
+                                opacity: 0.85
+                                elide: Text.ElideRight
+                                Layout.fillWidth: true
+                                text: root.deskflowStatus.role === "server"
+                                    ? ("Glide " + (root.deskflowStatus.edge || "top").toUpperCase() + " → " + root.deskflowStatus.peer_name)
+                                    : "Receiving mouse & keyboard"
+                            }
+                        }
+
+                        PlasmaComponents.Button {
+                            text: "Stop"
+                            icon.name: "media-playback-stop-symbolic"
+                            onClicked: root.runCmd("qdbus6 org.weave.Daemon1 /org/weave/Daemon1 org.weave.Daemon1.StopDeskflow")
+                        }
+                    }
+                }
+
                 // Empty State
                 PlasmaExtras.PlaceholderMessage {
                     visible: root.devices.length === 0
@@ -438,9 +552,9 @@ PlasmoidItem {
                                     visible: modelData.kind !== "phone"
                                     text: "Mouse & KB"
                                     icon.name: "input-mouse-symbolic"
-                                    PlasmaComponents.ToolTip.text: "Share this laptop's mouse & keyboard with " + modelData.device_name + " (Ctrl+Alt+Esc to return)"
+                                    PlasmaComponents.ToolTip.text: "Enable Deskflow seamless screen-edge control with " + modelData.device_name
                                     PlasmaComponents.ToolTip.visible: hovered
-                                    onClicked: root.runCmd("weave-control " + root.shellQuote(modelData.device_id) + " " + root.shellQuote(modelData.device_name) + " &")
+                                    onClicked: root.runCmd("qdbus6 org.weave.Daemon1 /org/weave/Daemon1 org.weave.Daemon1.StartDeskflow " + root.shellQuote(modelData.device_id) + " ''")
                                 }
 
                                 PlasmaComponents.Button {

@@ -49,6 +49,11 @@ trait WeaveDaemon {
     fn set_audio_relay_volume(&self, percent: u8) -> zbus::Result<u8>;
     fn stop_audio_relay(&self) -> zbus::Result<bool>;
     fn get_audio_relay_status(&self) -> zbus::Result<String>;
+    fn stop_camera(&self) -> zbus::Result<bool>;
+    fn get_camera_status(&self) -> zbus::Result<String>;
+    fn start_deskflow(&self, device_id: &str, edge: &str) -> zbus::Result<String>;
+    fn stop_deskflow(&self) -> zbus::Result<bool>;
+    fn get_deskflow_status(&self) -> zbus::Result<String>;
     fn check_for_updates(&self, repo_override: &str) -> zbus::Result<String>;
     fn apply_update(&self, repo_override: &str) -> zbus::Result<String>;
 }
@@ -192,10 +197,16 @@ enum Commands {
         #[arg(long)]
         level: Option<u8>,
     },
-    /// Phase 6: Share mouse & keyboard with another Linux PC (Universal Control)
+    /// Phase 6: Deskflow-style seamless screen-edge mouse & keyboard sharing
     Control {
-        /// Target paired Linux PC ID or name
-        device: String,
+        /// One of: start, stop, status
+        action: String,
+        /// Target paired Linux PC ID or name (optional: auto-picks connected Linux PC)
+        #[arg(long, short = 'd')]
+        device: Option<String>,
+        /// Physical edge of THIS PC facing the other PC: top, bottom, left, right
+        #[arg(long, default_value = "")]
+        edge: String,
     },
     /// Check for or apply seamless GitHub Releases updates without manual reinstall
     Update {
@@ -449,24 +460,28 @@ async fn main() -> Result<()> {
                 println!("Audio Relay status: {raw}");
             }
         },
-        Commands::Control { device } => {
-            let id = resolve_device_id(&proxy, &device).await?;
-            let raw = proxy.list_devices().await?;
-            let peers: Vec<PeerSummary> = serde_json::from_str(&raw)?;
-            let name = peers
-                .into_iter()
-                .find(|p| p.device_id == id)
-                .map(|p| p.device_name)
-                .unwrap_or_else(|| device.clone());
-            println!("Launching Universal Control overlay for {name} (press Ctrl+Alt+Esc to return)...");
-            let status = std::process::Command::new("weave-control")
-                .args([&id, &name])
-                .status()
-                .context("failed to launch `weave-control`")?;
-            if !status.success() {
-                return Err(anyhow!("weave-control exited with {status}"));
+        Commands::Control {
+            action,
+            device,
+            edge,
+        } => match action.to_ascii_lowercase().as_str() {
+            "start" | "on" => {
+                let id = match device {
+                    Some(d) => resolve_device_id(&proxy, &d).await?,
+                    None => String::new(),
+                };
+                let msg = proxy.start_deskflow(&id, &edge).await?;
+                println!("{msg}");
             }
-        }
+            "stop" | "off" => {
+                proxy.stop_deskflow().await?;
+                println!("Deskflow seamless mouse & keyboard sharing stopped.");
+            }
+            _ => {
+                let raw = proxy.get_deskflow_status().await?;
+                println!("Deskflow status: {raw}");
+            }
+        },
         Commands::Update { check, repo } => {
             if check {
                 let raw = proxy.check_for_updates(&repo).await?;

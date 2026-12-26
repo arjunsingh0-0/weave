@@ -35,9 +35,21 @@ const IFACE_XML = `
     <method name="SetAudioRelayVolume"><arg type="y" direction="in"/><arg type="y" direction="out"/></method>
     <method name="StopAudioRelay"><arg type="b" direction="out"/></method>
     <method name="GetAudioRelayStatus"><arg type="s" direction="out"/></method>
+    <method name="StopCamera"><arg type="b" direction="out"/></method>
+    <method name="GetCameraStatus"><arg type="s" direction="out"/></method>
+    <method name="StartDeskflow"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="s" direction="out"/></method>
+    <method name="StopDeskflow"><arg type="b" direction="out"/></method>
+    <method name="GetDeskflowStatus"><arg type="s" direction="out"/></method>
     <method name="CheckForUpdates"><arg type="s" direction="in"/><arg type="s" direction="out"/></method>
     <method name="ApplyUpdate"><arg type="s" direction="in"/><arg type="s" direction="out"/></method>
     <signal name="DevicesChanged"/>
+    <signal name="CameraStatusChanged">
+      <arg type="s" name="from_device_id"/>
+      <arg type="s" name="from_device_name"/>
+      <arg type="b" name="active"/>
+      <arg type="s" name="lens"/>
+      <arg type="b" name="torch"/>
+    </signal>
     <signal name="AudioRelayChanged">
       <arg type="b" name="active"/>
       <arg type="s" name="peer_name"/>
@@ -144,6 +156,28 @@ class WeaveSettingsApp {
         this._audioBannerRow.add_suffix(audioCtrlBox);
         this._devicesGroup.add(this._audioBannerRow);
 
+        // Live Camera / Webcam Active Banner with 1-click Stop button
+        this._camBannerRow = new Adw.ActionRow({
+            title: 'Camera / Webcam Active',
+            subtitle: '',
+            visible: false,
+            use_markup: false,
+        });
+        this._camBannerRow.add_prefix(new Gtk.Image({icon_name: 'camera-web-symbolic'}));
+        const stopCamBtn = new Gtk.Button({
+            label: 'Stop Camera',
+            valign: Gtk.Align.CENTER,
+            css_classes: ['destructive-action'],
+        });
+        stopCamBtn.connect('clicked', () => {
+            this._proxy?.StopCameraRemote(() => {
+                this._toast('Camera / Webcam stopped');
+                this._refreshCameraStatus();
+            });
+        });
+        this._camBannerRow.add_suffix(stopCamBtn);
+        this._devicesGroup.add(this._camBannerRow);
+
         this._audioModeModel = Gtk.StringList.new([
             'Peer Only (Silence PC + Control Volume)',
             'Both Devices (PC + Peer Simultaneously)',
@@ -168,6 +202,92 @@ class WeaveSettingsApp {
         this._devicesGroup.add(this._audioModeRow);
         this._deviceRows = [];
         page.add(this._devicesGroup);
+
+        // 2b. Deskflow-Style Seamless Mouse & Keyboard + Visual Display Arrangement
+        const deskGroup = new Adw.PreferencesGroup({
+            title: 'Seamless Mouse &amp; Keyboard (Deskflow Mode)',
+            description: 'Arrange your monitors below, then enable to glide your cursor straight off the screen edge onto your other PC',
+        });
+        this._deskStatusRow = new Adw.ActionRow({
+            title: 'Seamless Edge Control',
+            subtitle: 'Off — click Enable or select a screen position below',
+            use_markup: false,
+        });
+        this._deskStatusRow.add_prefix(new Gtk.Image({icon_name: 'input-mouse-symbolic'}));
+        const deskBtnBox = new Gtk.Box({spacing: 6, valign: Gtk.Align.CENTER});
+        this._deskStartBtn = new Gtk.Button({label: 'Enable', css_classes: ['suggested-action']});
+        this._deskStartBtn.connect('clicked', () => {
+            const edge = this._settings?.uc_edge || 'top';
+            const peerId = this._settings?.uc_peer_id || '';
+            this._toast('Starting Wayland InputCapture — approve portal prompt if shown…');
+            this._proxy?.StartDeskflowRemote(peerId, edge, ([msg], err) => {
+                this._toast(err ? `Deskflow error: ${err.message}` : msg);
+                this._refreshDeskflowStatus();
+            });
+        });
+        this._deskStopBtn = new Gtk.Button({label: 'Stop', css_classes: ['destructive-action'], visible: false});
+        this._deskStopBtn.connect('clicked', () => {
+            this._proxy?.StopDeskflowRemote(() => {
+                this._toast('Seamless Mouse & Keyboard stopped');
+                this._refreshDeskflowStatus();
+            });
+        });
+        deskBtnBox.append(this._deskStartBtn);
+        deskBtnBox.append(this._deskStopBtn);
+        this._deskStatusRow.add_suffix(deskBtnBox);
+        deskGroup.add(this._deskStatusRow);
+
+        // Interactive 3x3 Visual Display Arrangement Canvas
+        const layoutFrame = new Gtk.Box({
+            orientation: Gtk.Orientation.VERTICAL,
+            spacing: 10,
+            margin_top: 10,
+            margin_bottom: 10,
+            margin_start: 12,
+            margin_end: 12,
+            halign: Gtk.Align.CENTER,
+        });
+        this._layoutHint = new Gtk.Label({
+            label: 'Click where your OTHER PC sits relative to THIS PC:',
+            css_classes: ['dim-label'],
+        });
+        const grid = new Gtk.Grid({
+            row_spacing: 8,
+            column_spacing: 8,
+            halign: Gtk.Align.CENTER,
+            row_homogeneous: true,
+            column_homogeneous: true,
+        });
+        this._edgeButtons = {};
+        const makeEdgeSlot = (edge, label, col, row) => {
+            const btn = new Gtk.ToggleButton({label});
+            btn.set_size_request(155, 52);
+            btn.connect('toggled', () => {
+                if (this._updatingEdgeUi || !btn.active)
+                    return;
+                this._setSelectedEdge(edge, true);
+            });
+            this._edgeButtons[edge] = btn;
+            grid.attach(btn, col, row, 1, 1);
+        };
+        makeEdgeSlot('top', '↑ Above (Top)', 1, 0);
+        makeEdgeSlot('left', '← Left', 0, 1);
+        const centerCard = new Gtk.Button({
+            label: 'This PC',
+            sensitive: false,
+            css_classes: ['accent'],
+        });
+        centerCard.set_size_request(155, 52);
+        grid.attach(centerCard, 1, 1, 1, 1);
+        makeEdgeSlot('right', 'Right →', 2, 1);
+        makeEdgeSlot('bottom', '↓ Below (Bottom)', 1, 2);
+
+        layoutFrame.append(this._layoutHint);
+        layoutFrame.append(grid);
+        const layoutCardRow = new Adw.PreferencesRow({activatable: false, selectable: false});
+        layoutCardRow.set_child(layoutFrame);
+        deskGroup.add(layoutCardRow);
+        page.add(deskGroup);
 
         // 3. Weave Account Key (BLE & Routerless P2P Continuity) + Direct Connect
         const meshGroup = new Adw.PreferencesGroup({
@@ -330,6 +450,72 @@ class WeaveSettingsApp {
         );
         this._proxy.connectSignal('DevicesChanged', () => this._refreshDevices());
         this._proxy.connectSignal('AudioRelayChanged', () => this._refreshAudioStatus());
+        this._proxy.connectSignal('CameraStatusChanged', () => this._refreshCameraStatus());
+    }
+
+    _setSelectedEdge(edge, save) {
+        this._updatingEdgeUi = true;
+        for (const [k, btn] of Object.entries(this._edgeButtons)) {
+            btn.active = (k === edge);
+            if (k === edge)
+                btn.add_css_class('suggested-action');
+            else
+                btn.remove_css_class('suggested-action');
+        }
+        const dirWord = edge === 'top' ? 'UP' : edge === 'bottom' ? 'DOWN' : edge === 'left' ? 'LEFT' : 'RIGHT';
+        this._layoutHint.set_label(`Selected: Glide mouse ${dirWord} off this screen to reach your other PC (ScrollLock returns)`);
+        this._updatingEdgeUi = false;
+
+        if (save && this._settings && this._proxy) {
+            this._settings.uc_edge = edge;
+            this._proxy.UpdateSettingsRemote(JSON.stringify(this._settings), () => {
+                this._toast(`Display position saved: other PC is ${edge.toUpperCase()} of this PC`);
+            });
+        }
+    }
+
+    _refreshCameraStatus() {
+        if (!this._proxy || !this._proxy.g_name_owner)
+            return;
+        this._proxy.GetCameraStatusRemote(([raw], err) => {
+            if (err)
+                return;
+            try {
+                const st = JSON.parse(raw);
+                if (st.active) {
+                    this._camBannerRow.subtitle = st.direction === 'sending'
+                        ? `Sharing this PC's webcam → ${st.peer_name}`
+                        : `Receiving live camera from ${st.peer_name} (/dev/video10)`;
+                    this._camBannerRow.visible = true;
+                } else {
+                    this._camBannerRow.visible = false;
+                }
+            } catch (_e) {}
+        });
+    }
+
+    _refreshDeskflowStatus() {
+        if (!this._proxy || !this._proxy.g_name_owner)
+            return;
+        this._proxy.GetDeskflowStatusRemote(([raw], err) => {
+            if (err)
+                return;
+            try {
+                const st = JSON.parse(raw);
+                if (st.active) {
+                    const edge = (st.edge || 'top').toUpperCase();
+                    this._deskStatusRow.subtitle = st.role === 'server'
+                        ? `Active — glide mouse ${edge} to control ${st.peer_name} (ScrollLock returns)`
+                        : `Receiving mouse & keyboard from primary PC (glide ${edge} to return)`;
+                    this._deskStartBtn.visible = false;
+                    this._deskStopBtn.visible = true;
+                } else {
+                    this._deskStatusRow.subtitle = 'Off — choose display position below and click Enable';
+                    this._deskStartBtn.visible = true;
+                    this._deskStopBtn.visible = false;
+                }
+            } catch (_e) {}
+        });
     }
 
     _refreshAudioStatus() {
@@ -391,12 +577,15 @@ class WeaveSettingsApp {
                     if (idx >= 0)
                         this._audioModeRow.selected = idx;
                 }
+                this._setSelectedEdge(this._settings.uc_edge || 'top', false);
                 this._loadingSettings = false;
             } catch (_e) {}
         });
 
         this._refreshDevices();
         this._refreshAudioStatus();
+        this._refreshCameraStatus();
+        this._refreshDeskflowStatus();
     }
 
     _refreshDevices() {
@@ -497,10 +686,14 @@ class WeaveSettingsApp {
                         if (dev.kind !== 'phone') {
                             const ctrlBtn = new Gtk.Button({
                                 label: 'Mouse & KB',
-                                tooltip_text: `Share mouse & keyboard with ${dev.device_name} (Ctrl+Alt+Esc to return)`,
+                                tooltip_text: `Enable Deskflow seamless edge sharing with ${dev.device_name}`,
                             });
                             ctrlBtn.connect('clicked', () => {
-                                Gio.Subprocess.new(['weave-control', dev.device_id, dev.device_name], Gio.SubprocessFlags.NONE);
+                                const edge = this._settings?.uc_edge || 'top';
+                                this._proxy.StartDeskflowRemote(dev.device_id, edge, ([msg], e) => {
+                                    this._toast(e ? `Deskflow error: ${e.message}` : msg);
+                                    this._refreshDeskflowStatus();
+                                });
                             });
                             btnBox.append(ctrlBtn);
                         }
@@ -509,6 +702,7 @@ class WeaveSettingsApp {
                         camBtn.connect('clicked', () => {
                             this._proxy.ControlCameraRemote(dev.device_id, 'start', 'rear_wide', false, true, (_r, e) => {
                                 this._toast(e ? `Camera error: ${e.message}` : `Camera sharing started from ${dev.device_name}`);
+                                this._refreshCameraStatus();
                             });
                         });
                         btnBox.append(camBtn);

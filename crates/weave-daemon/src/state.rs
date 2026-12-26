@@ -27,7 +27,7 @@ use crate::file_server::LinuxFileServer;
 use crate::hotspot;
 use crate::proximity;
 use crate::transfer::{CHUNK_SIZE, IncomingFileWriter, prepare_file_offer};
-use crate::universal_control::UniversalControlReceiver;
+use crate::universal_control::UniversalControlEngine;
 use crate::updater;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,9 +192,10 @@ pub struct WeaveCore {
     pub audio_relay: Arc<AudioRelayEngine>,
     pub camera: Arc<ContinuityCameraBridge>,
     pub webcam_sender: Arc<LocalWebcamStreamer>,
-    pub universal_control: Arc<UniversalControlReceiver>,
+    pub universal_control: Arc<UniversalControlEngine>,
     local_file_server: RwLock<Option<Arc<LinuxFileServer>>>,
     audio_relay_peer: RwLock<Option<(String, String, String)>>, // (peer_id, peer_name, direction)
+    camera_peer: RwLock<Option<(String, String, String)>>,      // (peer_id, peer_name, "receiving" | "sending")
     settings: RwLock<WeaveSettings>,
     trusted: RwLock<HashMap<String, TrustedPeer>>,
     peers: RwLock<HashMap<String, LivePeer>>,
@@ -252,9 +253,10 @@ impl WeaveCore {
             audio_relay: AudioRelayEngine::new(),
             camera: ContinuityCameraBridge::new(),
             webcam_sender: LocalWebcamStreamer::new(),
-            universal_control: UniversalControlReceiver::new(),
+            universal_control: UniversalControlEngine::new(),
             local_file_server: RwLock::new(None),
             audio_relay_peer: RwLock::new(None),
+            camera_peer: RwLock::new(None),
             settings: RwLock::new(settings),
             trusted: RwLock::new(trusted_map),
             peers: RwLock::new(peers),
@@ -388,6 +390,7 @@ impl WeaveCore {
 
     pub async fn connect_to_address(self: &Arc<Self>, addr: &str) -> Result<String> {
         let stream = TcpStream::connect(addr).await?;
+        let _ = stream.set_nodelay(true);
         let local_info = self.local_device_info().await;
         let hs = perform_client_handshake(stream, &self.identity, local_info).await?;
         let peer_id = hs.peer.device_id.clone();
@@ -397,6 +400,7 @@ impl WeaveCore {
     }
 
     pub async fn accept_incoming_tcp(self: &Arc<Self>, stream: TcpStream, remote: SocketAddr) -> Result<()> {
+        let _ = stream.set_nodelay(true);
         let local_info = self.local_device_info().await;
         let hs = perform_server_handshake(stream, &self.identity, local_info).await?;
         self.register_connected_channel(hs.peer, hs.sas_code, Some(remote.to_string()), hs.channel)
@@ -808,6 +812,11 @@ impl WeaveCore {
                     if let Some(tx) = tx_opt {
                         match self.webcam_sender.start(tx).await {
                             Ok(()) => {
+                                *self.camera_peer.write().await = Some((
+                                    peer_id.to_string(),
+                                    peer_name.clone(),
+                                    "sending".into(),
+                                ));
                                 let _ = self
                                     .send_to_peer(
                                         peer_id,
@@ -817,7 +826,7 @@ impl WeaveCore {
                                             torch: false,
                                             width: 1280,
                                             height: 720,
-                                            fps: 24,
+                                            fps: 30,
                                         },
                                     )
                                     .await;
@@ -827,6 +836,7 @@ impl WeaveCore {
                     }
                 } else if action == "stop" {
                     self.webcam_sender.stop().await;
+                    *self.camera_peer.write().await = None;
                     let _ = self
                         .send_to_peer(
                             peer_id,
@@ -836,7 +846,7 @@ impl WeaveCore {
                                 torch: false,
                                 width: 1280,
                                 height: 720,
-                                fps: 24,
+                                fps: 30,
                             },
                         )
                         .await;
@@ -850,6 +860,7 @@ impl WeaveCore {
             } => {
                 if !active {
                     self.camera.stop().await;
+                    *self.camera_peer.write().await = None;
                 }
                 let _ = self.events.send(DaemonEvent::CameraStatusChanged {
                     from_device_id: peer_id.to_string(),
@@ -1148,12 +1159,21 @@ impl WeaveCore {
                     direction,
                 });
             }
-            WeaveMessage::UniversalControl { action, .. } => {
-                if action == "start" {
+            WeaveMessage::UniversalControl {
+                action,
+                edge,
+                pos_norm,
+                ..
+            } => match action.as_str() {
+                "start" => {
                     let core = Arc::clone(self);
                     let pid = peer_id.to_string();
                     tokio::spawn(async move {
-                        match core.universal_control.start().await {
+                        match core
+                            .universal_control
+                            .start_client(pid.clone(), edge.clone())
+                            .await
+                        {
                             Ok(()) => {
                                 let _ = core
                                     .send_to_peer(
@@ -1161,28 +1181,42 @@ impl WeaveCore {
                                         WeaveMessage::UniversalControl {
                                             action: "ready".into(),
                                             message: "RemoteDesktop active".into(),
+                                            edge,
+                                            pos_norm: 0.5,
                                         },
                                     )
                                     .await;
                             }
                             Err(e) => {
-                                warn!("Universal Control start failed: {e}");
+                                warn!("Universal Control client start failed: {e}");
                                 let _ = core
                                     .send_to_peer(
                                         &pid,
                                         WeaveMessage::UniversalControl {
                                             action: "error".into(),
                                             message: e.to_string(),
+                                            edge: String::new(),
+                                            pos_norm: 0.5,
                                         },
                                     )
                                     .await;
                             }
                         }
                     });
-                } else if action == "stop" {
-                    self.universal_control.stop().await;
                 }
-            }
+                "enter" => {
+                    self.universal_control
+                        .handle_client_enter(&edge, pos_norm)
+                        .await;
+                }
+                "leave" => {
+                    self.universal_control.handle_peer_leave(pos_norm).await;
+                }
+                "stop" => {
+                    self.universal_control.stop_client().await;
+                }
+                _ => {}
+            },
             WeaveMessage::InputEvent {
                 kind,
                 dx,
@@ -1190,9 +1224,23 @@ impl WeaveCore {
                 code,
                 state,
             } => {
-                self.universal_control
+                if let Some((srv_peer_id, return_norm)) = self
+                    .universal_control
                     .inject_event(&kind, dx, dy, code, state)
-                    .await;
+                    .await
+                {
+                    let _ = self
+                        .send_to_peer(
+                            &srv_peer_id,
+                            WeaveMessage::UniversalControl {
+                                action: "leave".into(),
+                                message: String::new(),
+                                edge: String::new(),
+                                pos_norm: return_norm,
+                            },
+                        )
+                        .await;
+                }
             }
         }
         Ok(())
@@ -1743,32 +1791,73 @@ impl WeaveCore {
         }
     }
 
-    // === Phase 6: Universal Control (Desktop <-> Laptop Mouse & Keyboard Sharing) ===
-    pub async fn start_universal_control(self: &Arc<Self>, device_id: &str) -> Result<()> {
-        self.ensure_connected(device_id).await?;
-        self.send_to_peer(
-            device_id,
-            WeaveMessage::UniversalControl {
-                action: "start".into(),
-                message: String::new(),
-            },
-        )
-        .await
+    // === Phase 6: Deskflow-Style Universal Control (Seamless Screen-Edge Mouse & Keyboard) ===
+    pub async fn start_deskflow_server(
+        self: &Arc<Self>,
+        device_id: &str,
+        edge: &str,
+    ) -> Result<String> {
+        let target_id = if !device_id.trim().is_empty() {
+            device_id.to_string()
+        } else {
+            let peers = self.peers.read().await;
+            let trusted = self.trusted.read().await;
+            peers
+                .values()
+                .find(|p| {
+                    p.tx.is_some()
+                        && trusted.contains_key(&p.info.device_id)
+                        && p.info.kind != DeviceKind::Phone
+                })
+                .map(|p| p.info.device_id.clone())
+                .ok_or_else(|| anyhow!("no connected Linux PC found for Deskflow control"))?
+        };
+
+        self.ensure_connected(&target_id).await?;
+        let (peer_name, peer_tx) = {
+            let peers = self.peers.read().await;
+            let p = peers
+                .get(&target_id)
+                .ok_or_else(|| anyhow!("unknown device {target_id}"))?;
+            (
+                p.info.device_name.clone(),
+                p.tx.clone().ok_or_else(|| anyhow!("device not connected"))?,
+            )
+        };
+        let eff_edge = if edge.trim().is_empty() {
+            self.settings.read().await.uc_edge.clone()
+        } else {
+            edge.trim().to_ascii_lowercase()
+        };
+
+        self.universal_control
+            .start_server(target_id, peer_name, eff_edge, peer_tx)
+            .await
     }
 
-    pub async fn stop_universal_control(&self, device_id: &str) -> Result<()> {
-        self.universal_control.stop().await;
-        if !device_id.is_empty() {
-            let _ = self
-                .send_to_peer(
-                    device_id,
-                    WeaveMessage::UniversalControl {
-                        action: "stop".into(),
-                        message: String::new(),
-                    },
-                )
-                .await;
-        }
+    pub async fn stop_deskflow(&self) {
+        self.universal_control.stop_all().await;
+        self.broadcast_to_trusted(WeaveMessage::UniversalControl {
+            action: "stop".into(),
+            message: String::new(),
+            edge: String::new(),
+            pos_norm: 0.5,
+        })
+        .await;
+    }
+
+    pub async fn deskflow_status_json(&self) -> String {
+        self.universal_control.status_json().await
+    }
+
+    pub async fn start_universal_control(self: &Arc<Self>, device_id: &str) -> Result<()> {
+        let edge = self.settings.read().await.uc_edge.clone();
+        self.start_deskflow_server(device_id, &edge).await?;
+        Ok(())
+    }
+
+    pub async fn stop_universal_control(&self, _device_id: &str) -> Result<()> {
+        self.stop_deskflow().await;
         Ok(())
     }
 
@@ -1843,8 +1932,15 @@ impl WeaveCore {
 
         if action == "start" {
             self.camera.start(&peer_name, include_mic).await?;
+            *self.camera_peer.write().await = Some((
+                device_id.to_string(),
+                peer_name.clone(),
+                "receiving".into(),
+            ));
         } else if action == "stop" {
             self.camera.stop().await;
+            self.webcam_sender.stop().await;
+            *self.camera_peer.write().await = None;
         }
 
         self.ensure_connected(device_id).await?;
@@ -1858,6 +1954,70 @@ impl WeaveCore {
             },
         )
         .await
+    }
+
+    pub async fn stop_all_camera(&self) {
+        self.camera.stop().await;
+        self.webcam_sender.stop().await;
+        let prev = self.camera_peer.write().await.take();
+        if let Some((peer_id, peer_name, _)) = prev {
+            let _ = self
+                .send_to_peer(
+                    &peer_id,
+                    WeaveMessage::CameraControl {
+                        action: "stop".into(),
+                        lens: None,
+                        torch: Some(false),
+                        include_mic: Some(false),
+                    },
+                )
+                .await;
+            let _ = self.events.send(DaemonEvent::CameraStatusChanged {
+                from_device_id: peer_id,
+                from_device_name: peer_name,
+                active: false,
+                lens: String::new(),
+                torch: false,
+            });
+        } else {
+            self.broadcast_to_trusted(WeaveMessage::CameraControl {
+                action: "stop".into(),
+                lens: None,
+                torch: Some(false),
+                include_mic: Some(false),
+            })
+            .await;
+        }
+    }
+
+    pub async fn camera_status_json(&self) -> String {
+        let active_rx = self.camera.is_active().await;
+        let active_tx = self.webcam_sender.is_active().await;
+        let info = self.camera_peer.read().await;
+        if active_rx || active_tx {
+            let (peer_id, peer_name, direction) = info.clone().unwrap_or_else(|| {
+                (
+                    String::new(),
+                    "Device".into(),
+                    if active_tx { "sending" } else { "receiving" }.into(),
+                )
+            });
+            serde_json::json!({
+                "active": true,
+                "peer_id": peer_id,
+                "peer_name": peer_name,
+                "direction": direction,
+            })
+            .to_string()
+        } else {
+            serde_json::json!({
+                "active": false,
+                "peer_id": "",
+                "peer_name": "",
+                "direction": "",
+            })
+            .to_string()
+        }
     }
 
     // === Phase 4: Instant Hotspot & Proximity ===

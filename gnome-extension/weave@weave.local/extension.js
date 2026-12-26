@@ -83,6 +83,17 @@ const WEAVE_IFACE_XML = `
     <method name="StopAudioRelay">
       <arg type="b" direction="out"/>
     </method>
+    <method name="StopCamera">
+      <arg type="b" direction="out"/>
+    </method>
+    <method name="StartDeskflow">
+      <arg type="s" direction="in"/>
+      <arg type="s" direction="in"/>
+      <arg type="s" direction="out"/>
+    </method>
+    <method name="StopDeskflow">
+      <arg type="b" direction="out"/>
+    </method>
     <signal name="DevicesChanged"/>
     <signal name="PairingRequested">
       <arg type="s" name="device_id"/>
@@ -509,14 +520,22 @@ class WeaveMenuToggle extends QuickSettings.QuickMenuToggle {
                 camItem.connect('activate', () => this._extension.controlCamera(dev.device_id, 'start', 'rear_wide', false));
                 sub.menu.addMenuItem(camItem);
 
+                const stopCamItem = new PopupMenu.PopupMenuItem('Stop Camera / Webcam');
+                stopCamItem.connect('activate', () => this._extension.stopCamera());
+                sub.menu.addMenuItem(stopCamItem);
+
                 if (dev.kind === 'phone') {
                     const hsItem = new PopupMenu.PopupMenuItem('Instant Hotspot');
                     hsItem.connect('activate', () => this._extension.requestHotspot(dev.device_id, true));
                     sub.menu.addMenuItem(hsItem);
                 } else {
-                    const ctrlItem = new PopupMenu.PopupMenuItem('Universal Control (Mouse & Keyboard)');
-                    ctrlItem.connect('activate', () => this._extension.launchUniversalControl(dev.device_id, dev.device_name));
+                    const ctrlItem = new PopupMenu.PopupMenuItem('Start Seamless Mouse & Keyboard (Deskflow)');
+                    ctrlItem.connect('activate', () => this._extension.startDeskflow(dev.device_id));
                     sub.menu.addMenuItem(ctrlItem);
+
+                    const stopCtrlItem = new PopupMenu.PopupMenuItem('Stop Seamless Mouse & Keyboard');
+                    stopCtrlItem.connect('activate', () => this._extension.stopDeskflow());
+                    sub.menu.addMenuItem(stopCtrlItem);
                 }
 
                 const audioExclItem = new PopupMenu.PopupMenuItem('Play PC Audio Here (Peer Only)');
@@ -999,12 +1018,25 @@ export default class WeaveExtension extends Extension {
         });
     }
 
-    launchUniversalControl(deviceId, deviceName) {
-        try {
-            Gio.Subprocess.new(['weave-control', deviceId, deviceName || 'Remote PC'], Gio.SubprocessFlags.NONE);
-        } catch (_e) {
-            Main.notify('Weave Universal Control', 'Ensure weave-control is installed.');
-        }
+    stopCamera() {
+        this._proxy?.StopCameraRemote(() => {
+            Main.notify('Weave Camera', 'Camera / Webcam stopped');
+        });
+    }
+
+    startDeskflow(deviceId) {
+        this._proxy?.StartDeskflowRemote(deviceId, '', ([msg], err) => {
+            if (err)
+                Main.notify('Weave Deskflow Error', err.message);
+            else
+                Main.notify('Weave Deskflow', msg || 'Seamless mouse & keyboard active');
+        });
+    }
+
+    stopDeskflow() {
+        this._proxy?.StopDeskflowRemote(() => {
+            Main.notify('Weave Deskflow', 'Seamless mouse & keyboard stopped');
+        });
     }
 
     launchSettingsApp() {

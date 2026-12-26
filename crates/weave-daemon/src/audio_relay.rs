@@ -12,8 +12,7 @@ use tracing::{info, warn};
 
 pub const AUDIO_RELAY_UDP_PORT: u16 = 42423;
 pub const AUDIO_MAGIC: &[u8; 4] = b"WVAU";
-/// 7ms of 48kHz stereo s16le PCM = 1344 bytes (+ 12B header = 1356B < 1472B MTU -> zero IP fragmentation,
-/// ~30% fewer UDP packets/sec over Wi-Fi than 5ms frames!)
+/// 7ms of 48kHz stereo s16le PCM = 1344 bytes (+ 12B header = 1356B < 1472B MTU -> zero IP fragmentation!)
 pub const PCM_PACKET_BYTES: usize = 1344;
 const VIRTUAL_SINK_NAME: &str = "weave_audio_relay";
 
@@ -66,13 +65,12 @@ struct ActiveReceiver {
     task: JoinHandle<()>,
 }
 
-/// Real-time AudioRelay-style audio streamer & receiver using PipeWire (`pw-record` / `pw-play` / `pactl`)
-/// over authenticated low-latency UDP (5ms PCM frames @ 48kHz stereo, ~25-40ms latency).
+/// Real-time AudioRelay-style audio streamer & receiver using `parec` / `pacat` (PipeWire-Pulse)
+/// over authenticated low-latency UDP (7ms PCM frames @ 48kHz stereo).
 ///
-/// Supports 3 output routing modes on both KDE Plasma 6 and GNOME:
-///  - `exclusive`: Peer becomes the native PipeWire playback device; laptop speakers mute; laptop volume controls peer!
-///  - `both`: Simultaneous playback on both laptop speakers and peer.
-///  - `virtual_only`: Exposes "Weave: <Peer>" sink for per-app routing without switching system default.
+/// Using `parec -d weave_audio_relay.monitor` wakes the virtual sink immediately (never `SUSPENDED`!),
+/// captures post-volume PCM so laptop volume keys & Plasma/GNOME volume sliders scale the remote
+/// device's volume in real time, and works identically on both KDE Plasma 6 and Ubuntu GNOME.
 pub struct AudioRelayEngine {
     sender: Mutex<Option<ActiveSender>>,
     receiver: Mutex<Option<ActiveReceiver>>,
@@ -104,12 +102,10 @@ impl AudioRelayEngine {
         let udp = UdpSocket::bind("0.0.0.0:0").await?;
         udp.connect(target).await?;
 
+        let previous_default_sink = get_default_sink().await;
         let mut null_sink_module_id: Option<String> = None;
-        let mut previous_default_sink: Option<String> = None;
 
         if matches!(mode, AudioOutputMode::Exclusive | AudioOutputMode::VirtualOnly) {
-            previous_default_sink = get_default_sink().await;
-            // Clean up any leftover Weave virtual sink first
             unload_existing_weave_sinks().await;
 
             let clean_desc: String = peer_name
@@ -143,7 +139,7 @@ impl AudioRelayEngine {
                     let mod_id = String::from_utf8_lossy(&out.stdout).trim().to_string();
                     if !mod_id.is_empty() {
                         null_sink_module_id = Some(mod_id);
-                        // Ensure virtual sink starts unmuted at 100%
+                        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
                         let _ = Command::new("pactl")
                             .args(["set-sink-mute", VIRTUAL_SINK_NAME, "0"])
                             .output()
@@ -165,35 +161,56 @@ impl AudioRelayEngine {
             }
         }
 
-        let mut cmd = Command::new("pw-record");
-        cmd.args([
-            "--raw",
-            "--rate=48000",
-            "--channels=2",
-            "--format=s16",
-            "--latency=25ms",
-        ]);
-        if null_sink_module_id.is_some() {
-            // Capture the virtual sink's monitor directly -> laptop volume keys & slider scale PCM in real time!
-            cmd.args(["--target", VIRTUAL_SINK_NAME, "-P", "stream.capture.sink=true"]);
+        // Determine exact monitor source to capture via `parec` (direct PipeWire-Pulse monitor!)
+        let monitor_source = if null_sink_module_id.is_some() {
+            format!("{VIRTUAL_SINK_NAME}.monitor")
+        } else if let Some(ref def_sink) = previous_default_sink {
+            format!("{def_sink}.monitor")
         } else {
-            // Simultaneous / fallback mode: capture default speaker monitor
-            cmd.args(["-P", "stream.capture.sink=true"]);
-        }
-        cmd.arg("-")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            "@DEFAULT_MONITOR@".to_string()
+        };
 
-        let mut child = cmd
+        // Prefer `parec` (binds directly to `*.monitor` and wakes null-sink immediately);
+        // fall back to `pw-record` only if `parec` is unavailable.
+        let mut child = match Command::new("parec")
+            .args([
+                "--raw",
+                "--rate=48000",
+                "--channels=2",
+                "--format=s16le",
+                "--latency-msec=20",
+                "-d",
+                &monitor_source,
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()
-            .context("failed to spawn pw-record for Audio Relay")?;
+        {
+            Ok(c) => c,
+            Err(_) => Command::new("pw-record")
+                .args([
+                    "--raw",
+                    "--rate=48000",
+                    "--channels=2",
+                    "--format=s16",
+                    "--latency=25ms",
+                    "-P",
+                    "stream.capture.sink=true",
+                    "-",
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .context("failed to spawn parec/pw-record for Audio Relay")?,
+        };
 
         let mut stdout = child
             .stdout
             .take()
-            .context("failed to open stdout from pw-record")?;
+            .context("failed to open stdout from parec/pw-record")?;
 
         let tag = token_tag4(token);
+        let target_label = target.to_string();
         let task = tokio::spawn(async move {
             let mut pcm = [0u8; PCM_PACKET_BYTES];
             let mut packet = [0u8; 12 + PCM_PACKET_BYTES];
@@ -206,6 +223,9 @@ impl AudioRelayEngine {
                     Ok(_) => {
                         packet[8..12].copy_from_slice(&seq.to_be_bytes());
                         packet[12..].copy_from_slice(&pcm);
+                        if seq == 0 {
+                            info!("Audio Relay sender streaming live PCM frames → {target_label}");
+                        }
                         seq = seq.wrapping_add(1);
                         let _ = udp.send(&packet).await;
                     }
@@ -232,7 +252,7 @@ impl AudioRelayEngine {
             volume_percent: 100,
         });
         info!(
-            "Audio Relay sending desktop PipeWire audio → {target} (mode={}, 48kHz stereo 5ms UDP)",
+            "Audio Relay sending '{monitor_source}' → {target} (mode={}, 48kHz stereo 7ms UDP)",
             effective_mode.as_str()
         );
         Ok(effective_mode)
@@ -277,7 +297,7 @@ impl AudioRelayEngine {
         }
     }
 
-    /// Listen on UDP `AUDIO_RELAY_UDP_PORT` for authenticated 48kHz stereo PCM and play via PipeWire.
+    /// Listen on UDP `AUDIO_RELAY_UDP_PORT` for authenticated 48kHz stereo PCM and play via PipeWire/Pulse.
     pub async fn start_receiving(&self, token: &str, peer_name: &str) -> Result<()> {
         self.stop_receiving().await;
 
@@ -285,35 +305,58 @@ impl AudioRelayEngine {
             .await
             .with_context(|| format!("failed to bind UDP :{AUDIO_RELAY_UDP_PORT} for Audio Relay"))?;
 
-        let safe_name: String = peer_name
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-            .collect();
-        let props = format!("node.description=Weave_Audio_{safe_name}");
-
-        let mut child = Command::new("pw-play")
+        let stream_label = format!("Weave Audio ({peer_name})");
+        let mut child = match Command::new("pacat")
             .args([
+                "--playback",
                 "--raw",
                 "--rate=48000",
                 "--channels=2",
-                "--format=s16",
-                "--latency=60ms",
-                "-P",
-                &props,
-                "-",
+                "--format=s16le",
+                "--latency-msec=50",
+                "--stream-name",
+                &stream_label,
+                "--client-name",
+                "Weave",
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .context("failed to spawn pw-play for Audio Relay")?;
+        {
+            Ok(c) => c,
+            Err(_) => {
+                let safe_name: String = peer_name
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                    .collect();
+                let props = format!("node.description=Weave_Audio_{safe_name}");
+                Command::new("pw-play")
+                    .args([
+                        "--raw",
+                        "--rate=48000",
+                        "--channels=2",
+                        "--format=s16",
+                        "--latency=60ms",
+                        "-P",
+                        &props,
+                        "-",
+                    ])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .context("failed to spawn pacat/pw-play for Audio Relay")?
+            }
+        };
 
         let mut stdin = child
             .stdin
             .take()
-            .context("failed to open stdin to pw-play")?;
+            .context("failed to open stdin to pacat/pw-play")?;
 
         let expected_tag = token_tag4(token);
+        let peer_lbl = peer_name.to_string();
         let task = tokio::spawn(async move {
             let mut buf = [0u8; 4096];
             let mut prebuf: Vec<u8> = Vec::with_capacity(16 * 1024);
@@ -330,6 +373,7 @@ impl AudioRelayEngine {
                             prebuf.extend_from_slice(&buf[12..n]);
                             if prebuf.len() >= PRIME_BYTES {
                                 primed = true;
+                                info!("Audio Relay receiver playing live audio from {peer_lbl}");
                                 if stdin.write_all(&prebuf).await.is_err() {
                                     break;
                                 }
@@ -349,7 +393,7 @@ impl AudioRelayEngine {
         });
 
         *self.receiver.lock().await = Some(ActiveReceiver { child, task });
-        info!("Audio Relay receiving on UDP :{AUDIO_RELAY_UDP_PORT} from {peer_name} → PipeWire");
+        info!("Audio Relay listening on UDP :{AUDIO_RELAY_UDP_PORT} for {peer_name} → PipeWire");
         Ok(())
     }
 

@@ -381,12 +381,18 @@ pub enum WeaveMessage {
         volume_percent: u8,
     },
 
-    /// Phase 6: Universal Control (Desktop <-> Laptop Mouse & Keyboard Sharing over Wayland Portals)
+    /// Phase 6: Deskflow-style Universal Control (Desktop <-> Laptop Seamless Mouse & Keyboard Sharing)
     UniversalControl {
-        /// One of: "start", "stop", "ready", "error"
+        /// One of: "start", "stop", "ready", "enter", "leave", "error"
         action: String,
         #[serde(default)]
         message: String,
+        /// Screen edge being entered/left: "top", "bottom", "left", "right"
+        #[serde(default)]
+        edge: String,
+        /// Normalized 0.0..=1.0 coordinate along the shared edge
+        #[serde(default)]
+        pos_norm: f64,
     },
     InputEvent {
         /// One of: "motion", "button", "scroll", "key"

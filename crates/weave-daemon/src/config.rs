@@ -35,6 +35,15 @@ pub struct WeaveSettings {
     pub update_repo: Option<String>,
     #[serde(default = "default_true")]
     pub auto_update: bool,
+    /// Deskflow-style Seamless Mouse & Keyboard Sharing role: "off", "server", or "client"
+    #[serde(default = "default_uc_role")]
+    pub uc_role: String,
+    /// Target peer device ID for Seamless Mouse & Keyboard Sharing (empty = auto-pick Linux peer)
+    #[serde(default)]
+    pub uc_peer_id: String,
+    /// Screen edge on THIS PC facing the other PC: "top", "bottom", "left", "right"
+    #[serde(default = "default_uc_edge")]
+    pub uc_edge: String,
 }
 
 fn default_audio_mode() -> String {
@@ -47,6 +56,19 @@ fn default_update_repo() -> Option<String> {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_uc_role() -> String {
+    "off".to_string()
+}
+
+fn default_uc_edge() -> String {
+    // Laptop (battery present) defaults to "top" (below Desktop); Desktop defaults to "bottom" (above Laptop)
+    if read_linux_battery().0.is_some() {
+        "top".to_string()
+    } else {
+        "bottom".to_string()
+    }
 }
 
 impl Default for WeaveSettings {
@@ -69,6 +91,9 @@ impl Default for WeaveSettings {
             audio_relay_mode: default_audio_mode(),
             update_repo: default_update_repo(),
             auto_update: true,
+            uc_role: default_uc_role(),
+            uc_peer_id: String::new(),
+            uc_edge: default_uc_edge(),
         }
     }
 }

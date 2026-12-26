@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
@@ -13,12 +13,11 @@ use tracing::{debug, info, warn};
 use weave_protocol::WeaveMessage;
 
 /// Bridges upright JPEG frames and PCM16 microphone audio from a paired Android phone
-/// directly into a real V4L2 virtual camera (`/dev/videoN` via `v4l2loopback`) using
-/// low-latency `ffmpeg`, plus PipeWire microphone audio via `pw-cat`.
+/// or another Linux PC directly into a real V4L2 virtual camera (`/dev/video10` via `v4l2loopback`)
+/// using low-latency `ffmpeg`, plus PipeWire microphone audio via `pw-cat`.
 ///
-/// PipeWire + WirePlumber automatically expose the `v4l2loopback` device as a true
-/// hardware webcam ("Weave Phone Camera") in GNOME Camera (Snapshot), Chrome, Firefox,
-/// Google Meet, Zoom, Discord, and OBS — zero blank screen, zero green bar, upright portrait & landscape!
+/// Automatically resets `/dev/video10` out of cold-boot `640x480 BGR4` into locked `1920x1080 YUYV`
+/// so Kamoso, GNOME Camera, Chrome, Meet, Zoom, Discord, and OBS work even right after reboot!
 pub struct ContinuityCameraBridge {
     video: Mutex<Option<ActivePipe>>,
     audio: Mutex<Option<ActivePipe>>,
@@ -42,19 +41,48 @@ impl ContinuityCameraBridge {
 
         let v4l2_dev = find_weave_v4l2_device().ok_or_else(|| {
             anyhow!(
-                "v4l2loopback virtual camera not loaded — run `sudo /home/arjun/Documents/Development/weave/packaging/setup-camera-module.sh` once"
+                "v4l2loopback virtual camera not loaded — run `sudo /usr/share/weave/setup-camera-module.sh` once"
             )
         })?;
-
         let v4l2_path = v4l2_dev.to_string_lossy().to_string();
-        // Ensure v4l2loopback keeps its locked format and sustains steady framerate
-        let _ = Command::new("v4l2-ctl")
-            .args(["-d", &v4l2_path, "-c", "keep_format=1", "-c", "sustain_framerate=1"])
-            .output()
-            .await;
 
-        // Auto-detect /dev/video10 locked dimensions (1920x1080 default, or 3840x2160 in 4K mode)
-        let (out_w, out_h) = detect_v4l2_dimensions(&v4l2_path).await.unwrap_or((1920, 1080));
+        // Check if /dev/video10 is already initialized to YUYV (1080p or 4K).
+        // After a cold reboot, v4l2loopback defaults to 640x480 BGR4 which breaks ffmpeg yuyv422!
+        let (out_w, out_h) = match detect_v4l2_yuyv_dimensions(&v4l2_path).await {
+            Some(dims) => dims,
+            None => {
+                info!("initializing {v4l2_path} from cold-boot format → 1920x1080 YUYV");
+                let _ = Command::new("v4l2-ctl")
+                    .args(["-d", &v4l2_path, "-c", "keep_format=0", "-c", "sustain_framerate=0"])
+                    .output()
+                    .await;
+                let _ = Command::new("ffmpeg")
+                    .args([
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "color=c=black:s=1920x1080:r=30",
+                        "-frames:v",
+                        "2",
+                        "-pix_fmt",
+                        "yuyv422",
+                        "-f",
+                        "v4l2",
+                        &v4l2_path,
+                    ])
+                    .output()
+                    .await;
+                let _ = Command::new("v4l2-ctl")
+                    .args(["-d", &v4l2_path, "-c", "keep_format=1", "-c", "sustain_framerate=1"])
+                    .output()
+                    .await;
+                (1920, 1080)
+            }
+        };
+
         let vf = format!(
             "scale={out_w}:{out_h}:force_original_aspect_ratio=decrease:flags=lanczos,pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2"
         );
@@ -63,7 +91,7 @@ impl ContinuityCameraBridge {
             .args([
                 "-hide_banner",
                 "-loglevel",
-                "error",
+                "warning",
                 "-fflags",
                 "nobuffer",
                 "-flags",
@@ -84,7 +112,7 @@ impl ContinuityCameraBridge {
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .with_context(|| format!("failed to spawn ffmpeg v4l2 camera sink on {v4l2_path}"))?;
 
@@ -92,6 +120,16 @@ impl ContinuityCameraBridge {
             .stdin
             .take()
             .context("failed to open stdin pipe to ffmpeg")?;
+        if let Some(stderr) = child.stderr.take() {
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if !line.trim().is_empty() {
+                        warn!("camera receiver ffmpeg: {line}");
+                    }
+                }
+            });
+        }
 
         *self.video.lock().await = Some(ActivePipe { child, stdin });
         info!("Continuity Camera active for {device_name} → {v4l2_path} ({out_w}x{out_h} YUY2 30fps)");
@@ -175,20 +213,24 @@ impl ContinuityCameraBridge {
     }
 }
 
-/// Reads the currently locked Width/Height of a v4l2loopback device (e.g. 1920x1080 or 3840x2160).
-async fn detect_v4l2_dimensions(v4l2_path: &str) -> Option<(u32, u32)> {
+/// Returns `(width, height)` ONLY if `/dev/video10` is already set to YUYV (`>= 1280x720`).
+/// Returns `None` if `/dev/video10` is still in cold-boot `640x480 BGR4` so we re-initialize it!
+async fn detect_v4l2_yuyv_dimensions(v4l2_path: &str) -> Option<(u32, u32)> {
     let out = Command::new("v4l2-ctl")
         .args(["-d", v4l2_path, "--get-fmt-video"])
         .output()
         .await
         .ok()?;
     let stdout = String::from_utf8_lossy(&out.stdout);
+    if !stdout.contains("YUYV") {
+        return None;
+    }
     for line in stdout.lines() {
         if let Some(rest) = line.split("Width/Height").nth(1) {
             let cleaned = rest.trim().trim_start_matches(':').trim();
             if let Some((w_s, h_s)) = cleaned.split_once('/') {
                 if let (Ok(w), Ok(h)) = (w_s.trim().parse::<u32>(), h_s.trim().parse::<u32>()) {
-                    if w >= 640 && h >= 480 {
+                    if w >= 1280 && h >= 720 {
                         return Some((w, h));
                     }
                 }
@@ -239,7 +281,6 @@ pub fn find_local_hardware_webcam() -> Option<PathBuf> {
         if label.contains("weave") || label.contains("loopback") || label.contains("dummy") {
             continue;
         }
-        // Skip metadata-only nodes (typically odd video indices when even index exists)
         candidates.push((idx, PathBuf::from(format!("/dev/{dev_name}"))));
     }
     candidates.sort_by_key(|(idx, _)| *idx);
@@ -271,19 +312,41 @@ impl LocalWebcamStreamer {
             .ok_or_else(|| anyhow!("no physical hardware webcam found under /dev/video*"))?;
         let cam_path = cam_dev.to_string_lossy().to_string();
 
-        let mut child = Command::new("ffmpeg")
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-f",
-                "v4l2",
-                "-framerate",
-                "24",
+        // Check if webcam natively supports MJPG (zero-CPU hardware MJPEG copy @ 30fps!)
+        let supports_mjpg = Command::new("v4l2-ctl")
+            .args(["-d", &cam_path, "--list-formats-ext"])
+            .output()
+            .await
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains("MJPG"))
+            .unwrap_or(false);
+
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-hide_banner", "-loglevel", "warning", "-f", "v4l2"]);
+        if supports_mjpg {
+            cmd.args([
+                "-input_format",
+                "mjpeg",
                 "-video_size",
                 "1280x720",
+                "-framerate",
+                "30",
                 "-i",
                 &cam_path,
+                "-c:v",
+                "copy",
+                "-f",
+                "mjpeg",
+                "pipe:1",
+            ]);
+        } else {
+            // Universal fallback: let webcam negotiate native format/fps, encode to MJPEG
+            cmd.args([
+                "-i",
+                &cam_path,
+                "-vf",
+                "scale=1280:-2",
+                "-r",
+                "24",
                 "-c:v",
                 "mjpeg",
                 "-q:v",
@@ -291,10 +354,12 @@ impl LocalWebcamStreamer {
                 "-f",
                 "mjpeg",
                 "pipe:1",
-            ])
+            ]);
+        }
+        let mut child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .with_context(|| format!("failed to spawn ffmpeg webcam capture on {cam_path}"))?;
 
@@ -302,7 +367,18 @@ impl LocalWebcamStreamer {
             .stdout
             .take()
             .context("failed to read MJPEG stdout from ffmpeg")?;
+        if let Some(stderr) = child.stderr.take() {
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if !line.trim().is_empty() {
+                        warn!("local webcam ffmpeg: {line}");
+                    }
+                }
+            });
+        }
 
+        let cam_label = cam_path.clone();
         let task = tokio::spawn(async move {
             let mut buf = [0u8; 32 * 1024];
             let mut acc: Vec<u8> = Vec::with_capacity(256 * 1024);
@@ -313,7 +389,6 @@ impl LocalWebcamStreamer {
                     Ok(0) => break,
                     Ok(n) => {
                         acc.extend_from_slice(&buf[..n]);
-                        // Extract complete JPEG frames bounded by SOI (0xFF 0xD8) .. EOI (0xFF 0xD9)
                         loop {
                             let Some(soi) = acc.windows(2).position(|w| w == [0xFF, 0xD8]) else {
                                 if acc.len() > 512 * 1024 {
@@ -330,6 +405,9 @@ impl LocalWebcamStreamer {
                             let frame_end = 2 + eoi_rel + 2;
                             let frame: Vec<u8> = acc.drain(0..frame_end).collect();
                             seq += 1;
+                            if seq == 1 {
+                                info!("local webcam streaming live MJPEG frames from {cam_label} ({} bytes)", frame.len());
+                            }
                             let msg = WeaveMessage::CameraFrame {
                                 seq,
                                 width: 1280,
@@ -337,7 +415,6 @@ impl LocalWebcamStreamer {
                                 rotation: 0,
                                 jpeg_b64: B64.encode(&frame),
                             };
-                            // Drop gracefully if peer queue is full to preserve low latency
                             if peer_tx.try_send(msg).is_err() && peer_tx.is_closed() {
                                 return;
                             }
@@ -352,7 +429,9 @@ impl LocalWebcamStreamer {
         });
 
         *self.active.lock().await = Some(ActiveWebcamSender { child, task });
-        info!("sharing local hardware webcam {cam_path} (1280x720@24fps) over Weave mesh");
+        info!(
+            "sharing local hardware webcam {cam_path} (mjpg_copy={supports_mjpg}) over Weave mesh"
+        );
         Ok(())
     }
 
@@ -362,5 +441,9 @@ impl LocalWebcamStreamer {
             let _ = s.child.kill().await;
             info!("stopped sharing local hardware webcam");
         }
+    }
+
+    pub async fn is_active(&self) -> bool {
+        self.active.lock().await.is_some()
     }
 }
