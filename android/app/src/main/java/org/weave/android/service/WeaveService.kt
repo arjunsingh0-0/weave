@@ -191,13 +191,19 @@ class WeaveService : Service() {
     fun installAvailableUpdate() {
         val info = _updateAvailableFlow.value ?: return
         scope.launch {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O &&
+                !applicationContext.packageManager.canRequestPackageInstalls()
+            ) {
+                _statusFlow.value = "Allow 'Install unknown apps' for Weave, then tap Update again"
+                WeaveUpdater.downloadAndPromptInstall(applicationContext, info)
+                return@launch
+            }
             _statusFlow.value = "Downloading Weave ${info.latestTag} APK…"
             val ok = WeaveUpdater.downloadAndPromptInstall(applicationContext, info)
             if (ok) {
-                _updateAvailableFlow.value = null
                 _statusFlow.value = "Opening Android installer for ${info.latestTag}…"
             } else {
-                _statusFlow.value = "Failed to download APK update"
+                _statusFlow.value = "Failed to download APK update — tap Update to retry"
             }
         }
     }

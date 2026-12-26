@@ -17,6 +17,20 @@ android {
         versionName = (project.findProperty("weaveVersionName") as String?) ?: "0.1.0"
     }
 
+    signingConfigs {
+        create("weave") {
+            val customPath = project.findProperty("weaveKeystorePath") as String?
+            storeFile = if (!customPath.isNullOrBlank()) {
+                file(customPath)
+            } else {
+                file("${System.getProperty("user.home")}/.android/debug.keystore")
+            }
+            storePassword = (project.findProperty("weaveStorePassword") as String?) ?: "android"
+            keyAlias = (project.findProperty("weaveKeyAlias") as String?) ?: "androiddebugkey"
+            keyPassword = (project.findProperty("weaveKeyPassword") as String?) ?: "android"
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
@@ -25,8 +39,8 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
-            // Use the consistent Weave keystore (synced to CI via ANDROID_DEBUG_KEYSTORE_B64)
-            signingConfig = signingConfigs.getByName("debug")
+            // Always sign with the exact same Weave keystore as local builds (verified in CI)
+            signingConfig = signingConfigs.getByName("weave")
         }
     }
 

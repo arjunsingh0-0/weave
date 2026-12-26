@@ -2,6 +2,9 @@ package org.weave.android.service
 
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import android.util.Log
 import androidx.core.content.FileProvider
 import org.json.JSONObject
@@ -74,21 +77,52 @@ object WeaveUpdater {
 
     fun downloadAndPromptInstall(context: Context, info: AndroidUpdateInfo): Boolean {
         return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                !context.packageManager.canRequestPackageInstalls()
+            ) {
+                val permIntent = Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:${context.packageName}"),
+                ).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(permIntent)
+                return false
+            }
+
             val dir = File(context.cacheDir, "updates").apply { mkdirs() }
+            val tmpFile = File(dir, "weave-update.apk.tmp")
             val outFile = File(dir, "weave-update.apk")
 
             val conn = (URL(info.apkUrl).openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = true
                 connectTimeout = 10000
-                readTimeout = 30000
+                readTimeout = 45000
                 setRequestProperty("User-Agent", "Weave-Android-Updater")
             }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                conn.disconnect()
+                Log.e("WeaveUpdater", "APK download HTTP $code from ${info.apkUrl}")
+                return false
+            }
             conn.inputStream.use { input ->
-                FileOutputStream(outFile).use { output ->
+                FileOutputStream(tmpFile).use { output ->
                     input.copyTo(output, 64 * 1024)
                 }
             }
             conn.disconnect()
+
+            if (tmpFile.length() < 100_000L) {
+                tmpFile.delete()
+                Log.e("WeaveUpdater", "Downloaded APK unexpectedly small (${tmpFile.length()} bytes)")
+                return false
+            }
+            if (outFile.exists()) outFile.delete()
+            if (!tmpFile.renameTo(outFile)) {
+                tmpFile.copyTo(outFile, overwrite = true)
+                tmpFile.delete()
+            }
 
             val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
             val installIntent = Intent(Intent.ACTION_VIEW).apply {
