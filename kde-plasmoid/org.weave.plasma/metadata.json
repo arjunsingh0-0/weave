@@ -1,0 +1,21 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Weave Continuity"
+            }
+        ],
+        "Category": "System Information",
+        "Description": "Seamless Apple-style Continuity mesh for KDE Plasma 6 — Universal Clipboard, AirDrop, Continuity Camera, Phone Photos in Dolphin, and real-time Audio Relay.",
+        "EnabledByDefault": true,
+        "Icon": "network-wireless-signal-excellent-symbolic",
+        "Id": "org.weave.plasma",
+        "License": "MIT",
+        "Name": "Weave Continuity",
+        "Version": "0.1.0"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0",
+    "X-Plasma-NotificationArea": "true",
+    "X-Plasma-NotificationAreaCategory": "Hardware"
+}

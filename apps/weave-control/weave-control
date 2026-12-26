@@ -1,0 +1,214 @@
+#!/usr/bin/env -S gjs -m
+import System from 'system';
+import Adw from 'gi://Adw?version=1';
+import Gdk from 'gi://Gdk?version=4.0';
+import Gio from 'gi://Gio';
+import Gtk from 'gi://Gtk?version=4.0';
+
+const BUS_NAME = 'org.weave.Daemon1';
+const OBJECT_PATH = '/org/weave/Daemon1';
+
+const IFACE_XML = `
+<node>
+  <interface name="org.weave.Daemon1">
+    <method name="StartUniversalControl"><arg type="s" direction="in"/><arg type="b" direction="out"/></method>
+    <method name="StopUniversalControl"><arg type="s" direction="in"/><arg type="b" direction="out"/></method>
+    <method name="SendInputEvent">
+      <arg type="s" direction="in"/>
+      <arg type="s" direction="in"/>
+      <arg type="d" direction="in"/>
+      <arg type="d" direction="in"/>
+      <arg type="u" direction="in"/>
+      <arg type="u" direction="in"/>
+      <arg type="b" direction="out"/>
+    </method>
+  </interface>
+</node>
+`;
+
+const WeaveProxy = Gio.DBusProxy.makeProxyWrapper(IFACE_XML);
+
+const targetDeviceId = ARGV[0] || '';
+const targetDeviceName = ARGV[1] || targetDeviceId || 'Remote PC';
+
+if (!targetDeviceId) {
+    print('Usage: weave-control <device_id> [device_name]');
+    System.exit(1);
+}
+
+class WeaveUniversalControlApp {
+    constructor() {
+        this._app = new Adw.Application({
+            application_id: 'org.weave.UniversalControl',
+            flags: Gio.ApplicationFlags.NON_UNIQUE,
+        });
+        this._app.connect('activate', () => this._onActivate());
+        this._proxy = null;
+        this._lastX = null;
+        this._lastY = null;
+        this._sensitivity = 1.65;
+    }
+
+    run() {
+        return this._app.run([]);
+    }
+
+    _send(kind, dx, dy, code, state) {
+        if (!this._proxy || !this._proxy.g_name_owner)
+            return;
+        this._proxy.SendInputEventRemote(
+            targetDeviceId,
+            kind,
+            dx,
+            dy,
+            code >>> 0,
+            state >>> 0,
+            () => {}
+        );
+    }
+
+    _onActivate() {
+        this._proxy = new WeaveProxy(Gio.DBus.session, BUS_NAME, OBJECT_PATH, (_p, err) => {
+            if (!err) {
+                this._proxy.StartUniversalControlRemote(targetDeviceId, (_r, e2) => {
+                    if (e2)
+                        this._statusLabel.set_label(`Error: ${e2.message}`);
+                    else
+                        this._statusLabel.set_label(`Live — Move mouse & type here to control ${targetDeviceName}`);
+                });
+            }
+        });
+
+        const css = new Gtk.CssProvider();
+        css.load_from_string(`
+            window.weave-control-win {
+                background-color: rgba(10, 14, 22, 0.78);
+            }
+            .weave-control-card {
+                background-color: rgba(17, 23, 35, 0.92);
+                border: 1px solid rgba(45, 212, 191, 0.45);
+                border-radius: 20px;
+                padding: 28px 36px;
+            }
+        `);
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(),
+            css,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        );
+
+        const win = new Gtk.ApplicationWindow({
+            application: this._app,
+            title: `Weave Universal Control — ${targetDeviceName}`,
+            css_classes: ['weave-control-win'],
+        });
+        win.fullscreen();
+        this._win = win;
+
+        const rootBox = new Gtk.Box({
+            orientation: Gtk.Orientation.VERTICAL,
+            halign: Gtk.Align.CENTER,
+            valign: Gtk.Align.CENTER,
+            spacing: 14,
+            css_classes: ['weave-control-card'],
+        });
+
+        const title = new Gtk.Label({
+            label: `Controlling ${targetDeviceName}`,
+            css_classes: ['title-1'],
+        });
+        this._statusLabel = new Gtk.Label({
+            label: 'Requesting Wayland RemoteDesktop permission on peer…',
+            css_classes: ['dim-label'],
+        });
+        const hint = new Gtk.Label({
+            label: 'Press Ctrl + Alt + Esc (or click below) to return mouse & keyboard to this PC',
+        });
+
+        const releaseBtn = new Gtk.Button({
+            label: 'Return Control to This PC',
+            halign: Gtk.Align.CENTER,
+            css_classes: ['destructive-action', 'pill'],
+        });
+        releaseBtn.connect('clicked', () => this._releaseAndQuit());
+
+        rootBox.append(title);
+        rootBox.append(this._statusLabel);
+        rootBox.append(hint);
+        rootBox.append(releaseBtn);
+        win.set_child(rootBox);
+
+        // Pointer Motion (relative deltas)
+        const motion = new Gtk.EventControllerMotion();
+        motion.connect('motion', (_ctrl, x, y) => {
+            if (this._lastX !== null && this._lastY !== null) {
+                const dx = (x - this._lastX) * this._sensitivity;
+                const dy = (y - this._lastY) * this._sensitivity;
+                if (Math.abs(dx) > 0.1 || Math.abs(dy) > 0.1)
+                    this._send('motion', dx, dy, 0, 0);
+            }
+            this._lastX = x;
+            this._lastY = y;
+        });
+        motion.connect('leave', () => {
+            this._lastX = null;
+            this._lastY = null;
+        });
+        win.add_controller(motion);
+
+        // Mouse Clicks (Left=272, Middle=274, Right=273 in Linux evdev)
+        const click = new Gtk.GestureClick({button: 0});
+        const mapBtn = b => (b === 1 ? 272 : b === 3 ? 273 : b === 2 ? 274 : 272);
+        click.connect('pressed', () => {
+            this._send('button', 0, 0, mapBtn(click.get_current_button()), 1);
+        });
+        click.connect('released', () => {
+            this._send('button', 0, 0, mapBtn(click.get_current_button()), 0);
+        });
+        win.add_controller(click);
+
+        // Mouse Wheel / Trackpad Scroll
+        const scroll = new Gtk.EventControllerScroll({
+            flags: Gtk.EventControllerScrollFlags.BOTH_AXES,
+        });
+        scroll.connect('scroll', (_ctrl, dx, dy) => {
+            this._send('scroll', dx * 15.0, dy * 15.0, 0, 0);
+            return true;
+        });
+        win.add_controller(scroll);
+
+        // Keyboard (GDK hardware keycode - 8 == Linux evdev keycode!)
+        const keys = new Gtk.EventControllerKey();
+        keys.connect('key-pressed', (_ctrl, keyval, keycode, state) => {
+            const ctrlAlt = (state & Gdk.ModifierType.CONTROL_MASK) && (state & Gdk.ModifierType.ALT_MASK);
+            if ((ctrlAlt && keyval === Gdk.KEY_Escape) || keyval === Gdk.KEY_Scroll_Lock) {
+                this._releaseAndQuit();
+                return true;
+            }
+            const evdev = Math.max(0, keycode - 8);
+            this._send('key', 0, 0, evdev, 1);
+            return true;
+        });
+        keys.connect('key-released', (_ctrl, _keyval, keycode, _state) => {
+            const evdev = Math.max(0, keycode - 8);
+            this._send('key', 0, 0, evdev, 0);
+            return true;
+        });
+        win.add_controller(keys);
+
+        win.connect('close-request', () => {
+            this._proxy?.StopUniversalControlRemote(targetDeviceId, () => {});
+            return false;
+        });
+
+        win.present();
+    }
+
+    _releaseAndQuit() {
+        this._proxy?.StopUniversalControlRemote(targetDeviceId, () => {});
+        this._win?.close();
+        this._app.quit();
+    }
+}
+
+new WeaveUniversalControlApp().run();

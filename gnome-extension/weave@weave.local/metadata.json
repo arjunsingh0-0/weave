@@ -1,0 +1,8 @@
+{
+  "uuid": "weave@weave.local",
+  "name": "Weave Continuity",
+  "description": "Seamless Apple-Continuity-grade integration for GNOME: Universal Clipboard, AirDrop, App Handoff, Focus Sync, and multi-device mesh.",
+  "shell-version": ["46", "47", "48", "49", "50", "51"],
+  "version": 1,
+  "url": "https://github.com/weave-linux/weave"
+}

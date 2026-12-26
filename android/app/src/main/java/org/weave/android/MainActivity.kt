@@ -1,0 +1,1141 @@
+package org.weave.android
+
+import android.Manifest
+import android.app.NotificationManager
+import android.content.ClipboardManager
+import android.content.ComponentName
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.BatteryChargingFull
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Computer
+import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.Devices
+import androidx.compose.material.icons.rounded.DoNotDisturbOn
+import androidx.compose.material.icons.rounded.FlashlightOn
+import androidx.compose.material.icons.rounded.Headphones
+import androidx.compose.material.icons.rounded.Hub
+import androidx.compose.material.icons.rounded.Laptop
+import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.UploadFile
+import androidx.compose.material.icons.rounded.WifiTethering
+import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material.icons.rounded.VideocamOff
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import org.weave.android.service.AudioRelayUiState
+import org.weave.android.service.CameraUiState
+import org.weave.android.service.PeerUiState
+import org.weave.android.service.WeaveClipboardAccessibilityService
+import org.weave.android.service.WeaveNotificationListener
+import org.weave.android.service.WeaveService
+
+private val WeaveDarkScheme = darkColorScheme(
+    primary = Color(0xFF2DD4BF),
+    onPrimary = Color(0xFF06201E),
+    primaryContainer = Color(0xFF134E4A),
+    onPrimaryContainer = Color(0xFFCCFBF1),
+    secondary = Color(0xFF38BDF8),
+    background = Color(0xFF0A0E16),
+    surface = Color(0xFF111723),
+    surfaceVariant = Color(0xFF1B2436),
+    onBackground = Color(0xFFF1F5F9),
+    onSurface = Color(0xFFF1F5F9),
+    onSurfaceVariant = Color(0xFF94A3B8),
+    outline = Color(0xFF263248),
+)
+
+class MainActivity : ComponentActivity() {
+
+    private var pendingFileTargetPeer: String? = null
+
+    private val pickFileLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val peerId = pendingFileTargetPeer ?: return@registerForActivityResult
+        if (uri != null) {
+            WeaveService.instance?.sendFileUri(peerId, uri)
+            Toast.makeText(this, "AirDrop transfer started", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private val permsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) {
+        Toast.makeText(this, "Permissions updated", Toast.LENGTH_SHORT).show()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            WeaveService.instance?.syncSystemClipboardIfNew(this)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        WeaveService.ensureStarted(this)
+
+        setContent {
+            MaterialTheme(colorScheme = WeaveDarkScheme) {
+                WeaveRootApp(
+                    onPickFileForPeer = { peerId, mime ->
+                        pendingFileTargetPeer = peerId
+                        pickFileLauncher.launch(arrayOf(mime))
+                    },
+                    onPushClipboard = {
+                        val cm = getSystemService(ClipboardManager::class.java)
+                        val text = cm?.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
+                        if (text.isNotBlank()) {
+                            WeaveService.instance?.pushClipboardText(text)
+                            Toast.makeText(this, "Synced clipboard to Linux", Toast.LENGTH_SHORT).show()
+                        } else {
+                            Toast.makeText(this, "Clipboard is empty", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onRequestRuntimePerms = {
+                        val perms = mutableListOf(
+                            Manifest.permission.CAMERA,
+                            Manifest.permission.RECORD_AUDIO,
+                            Manifest.permission.READ_PHONE_STATE,
+                            Manifest.permission.ACCESS_FINE_LOCATION,
+                        )
+                        if (Build.VERSION.SDK_INT >= 33) {
+                            perms.add(Manifest.permission.POST_NOTIFICATIONS)
+                            perms.add(Manifest.permission.NEARBY_WIFI_DEVICES)
+                            perms.add(Manifest.permission.READ_MEDIA_IMAGES)
+                            perms.add(Manifest.permission.READ_MEDIA_VIDEO)
+                        } else {
+                            perms.add(Manifest.permission.READ_EXTERNAL_STORAGE)
+                        }
+                        if (Build.VERSION.SDK_INT >= 31) {
+                            perms.add(Manifest.permission.BLUETOOTH_ADVERTISE)
+                            perms.add(Manifest.permission.BLUETOOTH_CONNECT)
+                            perms.add(Manifest.permission.BLUETOOTH_SCAN)
+                        }
+                        permsLauncher.launch(perms.toTypedArray())
+                    },
+                    onOpenNotifAccess = {
+                        startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                    },
+                    onOpenAccessibilitySettings = {
+                        startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    },
+                    onOpenDndAccess = {
+                        startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
+                    },
+                    onRequestBatteryUnrestricted = {
+                        runCatching {
+                            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                                data = Uri.parse("package:$packageName")
+                            }
+                            startActivity(intent)
+                        }.onFailure {
+                            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                        }
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun WeaveRootApp(
+    onPickFileForPeer: (String, String) -> Unit,
+    onPushClipboard: () -> Unit,
+    onRequestRuntimePerms: () -> Unit,
+    onOpenNotifAccess: () -> Unit,
+    onOpenAccessibilitySettings: () -> Unit,
+    onOpenDndAccess: () -> Unit,
+    onRequestBatteryUnrestricted: () -> Unit,
+) {
+    var selectedTab by remember { mutableIntStateOf(0) }
+    val peers by WeaveService.peersFlow.collectAsState()
+    val statusMsg by WeaveService.statusFlow.collectAsState()
+    val cameraState by WeaveService.cameraStateFlow.collectAsState()
+    val audioRelayState by WeaveService.audioRelayStateFlow.collectAsState()
+
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        bottomBar = {
+            NavigationBar(
+                containerColor = MaterialTheme.colorScheme.surface,
+                tonalElevation = 0.dp,
+            ) {
+                NavigationBarItem(
+                    selected = selectedTab == 0,
+                    onClick = { selectedTab = 0 },
+                    icon = { Icon(Icons.Rounded.Hub, contentDescription = "Mesh") },
+                    label = { Text("Mesh") },
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 1,
+                    onClick = { selectedTab = 1 },
+                    icon = { Icon(Icons.Rounded.Videocam, contentDescription = "Camera") },
+                    label = { Text("Camera") },
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 2,
+                    onClick = { selectedTab = 2 },
+                    icon = { Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = "Share") },
+                    label = { Text("Share") },
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 3,
+                    onClick = { selectedTab = 3 },
+                    icon = { Icon(Icons.Rounded.Settings, contentDescription = "Setup") },
+                    label = { Text("Setup") },
+                )
+            }
+        },
+    ) { padding ->
+        when (selectedTab) {
+            0 -> MeshTab(
+                padding = padding,
+                peers = peers,
+                statusMsg = statusMsg,
+                audioRelayState = audioRelayState,
+                onSendFile = { onPickFileForPeer(it, "*/*") },
+                onOpenCameraTab = { peerId ->
+                    WeaveService.instance?.startCameraForPeer(peerId)
+                    selectedTab = 1
+                },
+                onPushClipboard = onPushClipboard,
+            )
+            1 -> CameraStudioTab(
+                padding = padding,
+                peers = peers,
+                cameraState = cameraState,
+                statusMsg = statusMsg,
+            )
+            2 -> ShareTab(
+                padding = padding,
+                peers = peers,
+                onPickFile = onPickFileForPeer,
+                onPushClipboard = onPushClipboard,
+            )
+            3 -> SetupTab(
+                padding = padding,
+                onRequestRuntimePerms = onRequestRuntimePerms,
+                onOpenNotifAccess = onOpenNotifAccess,
+                onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+                onOpenDndAccess = onOpenDndAccess,
+                onRequestBatteryUnrestricted = onRequestBatteryUnrestricted,
+            )
+        }
+    }
+}
+
+@Composable
+private fun MeshTab(
+    padding: PaddingValues,
+    peers: List<PeerUiState>,
+    statusMsg: String?,
+    audioRelayState: AudioRelayUiState,
+    onSendFile: (String) -> Unit,
+    onOpenCameraTab: (String) -> Unit,
+    onPushClipboard: () -> Unit,
+) {
+    val connectedCount = peers.count { it.connected && it.trusted }
+    var directAddr by remember { mutableStateOf("") }
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(padding)
+            .padding(horizontal = 18.dp),
+        contentPadding = PaddingValues(vertical = 18.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        // Brand Hero Card
+        item {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(
+                        Brush.linearGradient(
+                            colors = listOf(Color(0xFF132A3A), Color(0xFF111827)),
+                        ),
+                    )
+                    .border(1.dp, Color(0xFF2DD4BF).copy(alpha = 0.25f), RoundedCornerShape(24.dp))
+                    .padding(20.dp),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column {
+                            Text(
+                                "Weave",
+                                style = MaterialTheme.typography.headlineMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White,
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(if (connectedCount > 0) Color(0xFF22C55E) else Color(0xFFF59E0B)),
+                                )
+                                Text(
+                                    if (connectedCount > 0) "$connectedCount Linux device${if (connectedCount > 1) "s" else ""} linked"
+                                    else "Scanning encrypted LAN mesh…",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color(0xFFCBD5E1),
+                                )
+                            }
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = Color(0xFF2DD4BF).copy(alpha = 0.16f),
+                        ) {
+                            Text(
+                                "E2EE",
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color(0xFF2DD4BF),
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalButton(
+                            onClick = onPushClipboard,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(14.dp),
+                        ) {
+                            Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Sync Clip")
+                        }
+                        OutlinedButton(
+                            onClick = { WeaveService.instance?.startRouterlessP2pHotspot() },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(14.dp),
+                        ) {
+                            Icon(Icons.Rounded.WifiTethering, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Direct P2P")
+                        }
+                    }
+                }
+            }
+        }
+
+        if (audioRelayState.active) {
+            item {
+                var phoneAudioMode by remember { mutableStateOf("exclusive") }
+                Card(
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Headphones,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                )
+                                Column {
+                                    Text(
+                                        "Audio Relay Live",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                    Text(
+                                        "Playing ${audioRelayState.peerName ?: "PC"} audio (48kHz stereo)",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+                                    )
+                                }
+                            }
+                            Button(
+                                onClick = { WeaveService.instance?.stopAudioRelay() },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444), contentColor = Color.White),
+                                shape = RoundedCornerShape(12.dp),
+                            ) {
+                                Text("Stop")
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilterChip(
+                                selected = phoneAudioMode == "exclusive",
+                                onClick = {
+                                    phoneAudioMode = "exclusive"
+                                    audioRelayState.peerId?.let { WeaveService.instance?.startAudioRelayFromPc(it, "exclusive") }
+                                },
+                                label = { Text("Phone Only") },
+                            )
+                            FilterChip(
+                                selected = phoneAudioMode == "both",
+                                onClick = {
+                                    phoneAudioMode = "both"
+                                    audioRelayState.peerId?.let { WeaveService.instance?.startAudioRelayFromPc(it, "both") }
+                                },
+                                label = { Text("PC + Phone") },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (statusMsg != null) {
+            item {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        statusMsg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    )
+                }
+            }
+        }
+
+        item {
+            Text(
+                "DEVICES",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 4.dp, top = 4.dp),
+            )
+        }
+
+        if (peers.isEmpty()) {
+            item {
+                Card(
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(20.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            Icons.Rounded.Devices,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(34.dp),
+                        )
+                        Text("Waiting for Linux devices", fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "Ensure weaved is running on your CachyOS (KDE) or Ubuntu (GNOME) PC on the same Wi-Fi.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        } else {
+            items(peers, key = { it.deviceId }) { peer ->
+                ModernPeerCard(
+                    peer = peer,
+                    isAudioStreaming = audioRelayState.active && audioRelayState.peerId == peer.deviceId,
+                    onSendFile = { onSendFile(peer.deviceId) },
+                    onStartCam = { onOpenCameraTab(peer.deviceId) },
+                    onToggleAudio = {
+                        if (audioRelayState.active && audioRelayState.peerId == peer.deviceId) {
+                            WeaveService.instance?.stopAudioRelay()
+                        } else {
+                            WeaveService.instance?.startAudioRelayFromPc(peer.deviceId)
+                        }
+                    },
+                )
+            }
+        }
+
+        item {
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(Icons.Rounded.Link, contentDescription = null, tint = MaterialTheme.colorScheme.secondary, modifier = Modifier.size(18.dp))
+                        Text("Direct Connect (Tailscale / Custom IP)", style = MaterialTheme.typography.titleSmall)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = directAddr,
+                            onValueChange = { directAddr = it },
+                            placeholder = { Text("192.168.1.171:42421") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f),
+                        )
+                        Button(
+                            onClick = {
+                                if (directAddr.isNotBlank()) WeaveService.instance?.connectToAddress(directAddr.trim())
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                        ) {
+                            Text("Link")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ModernPeerCard(
+    peer: PeerUiState,
+    isAudioStreaming: Boolean,
+    onSendFile: () -> Unit,
+    onStartCam: () -> Unit,
+    onToggleAudio: () -> Unit,
+) {
+    val isLive = peer.connected && peer.trusted
+    Card(
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                width = 1.dp,
+                color = if (isLive) MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                else MaterialTheme.colorScheme.outline,
+                shape = RoundedCornerShape(22.dp),
+            ),
+    ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            if (peer.kind == "desktop") Icons.Rounded.Computer else Icons.Rounded.Laptop,
+                            contentDescription = null,
+                            tint = if (isLive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Column {
+                        Text(peer.deviceName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        val subtitle = when {
+                            isLive -> "${peer.osName} • Connected"
+                            peer.pairingPending -> "Verify SAS: ${peer.sasCode ?: ""}"
+                            peer.trusted -> "${peer.osName} • Offline"
+                            else -> "${peer.osName} • Nearby"
+                        }
+                        Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .size(10.dp)
+                        .clip(CircleShape)
+                        .background(if (isLive) Color(0xFF22C55E) else Color(0xFF64748B)),
+                )
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                when {
+                    peer.pairingPending -> {
+                        Button(
+                            onClick = { WeaveService.instance?.acceptPair(peer.deviceId) },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                        ) { Text("Trust & Pair") }
+                    }
+                    !peer.trusted -> {
+                        Button(
+                            onClick = { WeaveService.instance?.requestPair(peer.deviceId) },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                        ) { Text("Pair Device") }
+                    }
+                    else -> {
+                        if (peer.connected) {
+                            Button(
+                                onClick = onSendFile,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                            ) {
+                                Text("AirDrop")
+                            }
+                            FilledTonalButton(
+                                onClick = onToggleAudio,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                            ) {
+                                Text(if (isAudioStreaming) "Stop" else "Audio")
+                            }
+                            FilledTonalButton(
+                                onClick = onStartCam,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                            ) {
+                                Text("Cam")
+                            }
+                            FilledTonalButton(
+                                onClick = { WeaveService.instance?.ringPeer(peer.deviceId) },
+                                shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                            ) {
+                                Text("Ping")
+                            }
+                        } else {
+                            OutlinedButton(
+                                onClick = { peer.address?.let { WeaveService.instance?.connectToAddress(it) } },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.weight(1f),
+                            ) { Text("Reconnect") }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CameraStudioTab(
+    padding: PaddingValues,
+    peers: List<PeerUiState>,
+    cameraState: CameraUiState,
+    statusMsg: String?,
+) {
+    val activePeer = peers.firstOrNull { it.connected && it.trusted }
+    var selectedLens by remember { mutableStateOf(cameraState.lens) }
+    var selectedQuality by remember { mutableStateOf(cameraState.quality) }
+    var torchOn by remember { mutableStateOf(cameraState.torch) }
+    var includeMic by remember { mutableStateOf(cameraState.includeMic) }
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(padding)
+            .padding(horizontal = 18.dp),
+        contentPadding = PaddingValues(vertical = 18.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        item {
+            Text("Continuity Camera", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            Text(
+                "Use your phone as a native virtual webcam in KDE Kamoso, GNOME Camera, Meet, Zoom, or OBS.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        item {
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(22.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(72.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (cameraState.active) Color(0xFFD97706).copy(alpha = 0.22f)
+                                else MaterialTheme.colorScheme.surfaceVariant,
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            if (cameraState.active) Icons.Rounded.Videocam else Icons.Rounded.VideocamOff,
+                            contentDescription = null,
+                            tint = if (cameraState.active) Color(0xFFF59E0B) else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(34.dp),
+                        )
+                    }
+
+                    Text(
+                        if (cameraState.active) "Streaming Live to ${cameraState.targetName ?: "Linux"}"
+                        else if (activePeer != null) "Ready for ${activePeer.deviceName}"
+                        else "Connect a Linux desktop first",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+
+                    if (statusMsg != null) {
+                        Text(statusMsg, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+
+                    Button(
+                        enabled = activePeer != null || cameraState.active,
+                        onClick = {
+                            if (cameraState.active) {
+                                WeaveService.instance?.stopCamera()
+                            } else if (activePeer != null) {
+                                WeaveService.instance?.startCameraForPeer(activePeer.deviceId, selectedLens, torchOn, includeMic, selectedQuality)
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (cameraState.active) Color(0xFFEF4444) else MaterialTheme.colorScheme.primary,
+                        ),
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth().height(50.dp),
+                    ) {
+                        Text(
+                            if (cameraState.active) "Stop Continuity Camera" else "Start PipeWire Camera",
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            }
+        }
+
+        item {
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("Resolution", style = MaterialTheme.typography.titleSmall)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("1080p" to "1080p Full HD (30fps)", "4k" to "4K UHD").forEach { (q, label) ->
+                            FilterChip(
+                                selected = selectedQuality == q,
+                                onClick = {
+                                    selectedQuality = q
+                                    if (cameraState.active && activePeer != null) {
+                                        WeaveService.instance?.startCameraForPeer(activePeer.deviceId, selectedLens, torchOn, includeMic, q)
+                                    }
+                                },
+                                label = { Text(label) },
+                            )
+                        }
+                    }
+
+                    Text("Lens Selection", style = MaterialTheme.typography.titleSmall)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("rear_wide" to "Rear Wide", "rear_ultrawide" to "Desk View", "front" to "Front").forEach { (id, label) ->
+                            FilterChip(
+                                selected = selectedLens == id,
+                                onClick = {
+                                    selectedLens = id
+                                    if (cameraState.active && activePeer != null) {
+                                        WeaveService.instance?.startCameraForPeer(activePeer.deviceId, id, torchOn, includeMic, selectedQuality)
+                                    }
+                                },
+                                label = { Text(label) },
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Icon(Icons.Rounded.FlashlightOn, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                            Text("Studio Light (Torch)", style = MaterialTheme.typography.bodyMedium)
+                        }
+                        Switch(
+                            checked = torchOn,
+                            onCheckedChange = {
+                                torchOn = it
+                                if (cameraState.active && activePeer != null) {
+                                    WeaveService.instance?.startCameraForPeer(activePeer.deviceId, selectedLens, it, includeMic, selectedQuality)
+                                }
+                            },
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Icon(Icons.Rounded.Mic, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                            Text("Stream Phone Microphone", style = MaterialTheme.typography.bodyMedium)
+                        }
+                        Switch(
+                            checked = includeMic,
+                            onCheckedChange = { includeMic = it },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ShareTab(
+    padding: PaddingValues,
+    peers: List<PeerUiState>,
+    onPickFile: (String, String) -> Unit,
+    onPushClipboard: () -> Unit,
+) {
+    val activePeer = peers.firstOrNull { it.connected && it.trusted }
+    var handoffUrl by remember { mutableStateOf("") }
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(padding)
+            .padding(horizontal = 18.dp),
+        contentPadding = PaddingValues(vertical = 18.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        item {
+            Text("AirDrop & Handoff", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            Text(
+                if (activePeer != null) "Target: ${activePeer.deviceName} (Encrypted local transfer)"
+                else "Connect to your GNOME laptop or desktop to share instantly.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
+                ActionTile(
+                    icon = Icons.Rounded.PhotoLibrary,
+                    title = "Send Photo",
+                    subtitle = "Original quality",
+                    enabled = activePeer != null,
+                    modifier = Modifier.weight(1f),
+                    onClick = { activePeer?.let { onPickFile(it.deviceId, "image/*") } },
+                )
+                ActionTile(
+                    icon = Icons.Rounded.UploadFile,
+                    title = "Send File",
+                    subtitle = "Any document",
+                    enabled = activePeer != null,
+                    modifier = Modifier.weight(1f),
+                    onClick = { activePeer?.let { onPickFile(it.deviceId, "*/*") } },
+                )
+            }
+        }
+
+        item {
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Hand Off URL to GNOME Top Bar", style = MaterialTheme.typography.titleSmall)
+                    OutlinedTextField(
+                        value = handoffUrl,
+                        onValueChange = { handoffUrl = it },
+                        placeholder = { Text("https://example.com") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            enabled = activePeer != null && handoffUrl.isNotBlank(),
+                            onClick = {
+                                WeaveService.instance?.sendHandoffUri("Phone Link", handoffUrl.trim())
+                                handoffUrl = ""
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                        ) { Text("Push Handoff") }
+                        OutlinedButton(onClick = onPushClipboard, shape = RoundedCornerShape(12.dp)) {
+                            Text("Sync Clipboard")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ActionTile(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Card(
+        onClick = onClick,
+        enabled = enabled,
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        modifier = modifier,
+    ) {
+        Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(28.dp))
+            Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+private fun SetupTab(
+    padding: PaddingValues,
+    onRequestRuntimePerms: () -> Unit,
+    onOpenNotifAccess: () -> Unit,
+    onOpenAccessibilitySettings: () -> Unit,
+    onOpenDndAccess: () -> Unit,
+    onRequestBatteryUnrestricted: () -> Unit,
+) {
+    val ctx = LocalContext.current
+    val pm = ctx.getSystemService(PowerManager::class.java)
+    val batteryUnrestricted = pm?.isIgnoringBatteryOptimizations(ctx.packageName) == true
+    val nm = ctx.getSystemService(NotificationManager::class.java)
+    val dndGranted = nm?.isNotificationPolicyAccessGranted == true
+    val camGranted = ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+    val photosPerm = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_IMAGES else Manifest.permission.READ_EXTERNAL_STORAGE
+    val photosGranted = ContextCompat.checkSelfPermission(ctx, photosPerm) == PackageManager.PERMISSION_GRANTED
+    val enabledListeners = Settings.Secure.getString(ctx.contentResolver, "enabled_notification_listeners").orEmpty()
+    val notifBridgeGranted = enabledListeners.contains(ComponentName(ctx, WeaveNotificationListener::class.java).flattenToString())
+    val enabledAcc = Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES).orEmpty()
+    val autoClipGranted = enabledAcc.contains(ComponentName(ctx, WeaveClipboardAccessibilityService::class.java).flattenToString())
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(padding)
+            .padding(horizontal = 18.dp),
+        contentPadding = PaddingValues(vertical = 18.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        item {
+            Text("Seamless Setup", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            Text(
+                "Grant these once so Weave stays connected invisibly in the background without opening the app.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        item {
+            PermissionRow(
+                icon = Icons.Rounded.BatteryChargingFull,
+                title = "Always-On Background Mesh",
+                subtitle = "Disable Android battery throttling so GNOME auto-connects on login",
+                granted = batteryUnrestricted,
+                onClick = onRequestBatteryUnrestricted,
+            )
+        }
+        item {
+            PermissionRow(
+                icon = Icons.Rounded.Videocam,
+                title = "Camera, Mic & Photos Access",
+                subtitle = "Required for PipeWire Continuity Camera & wireless GNOME Photo Gallery",
+                granted = camGranted && photosGranted,
+                onClick = onRequestRuntimePerms,
+            )
+        }
+        item {
+            PermissionRow(
+                icon = Icons.Rounded.ContentPaste,
+                title = "Auto-Sync Phone Clipboard",
+                subtitle = "Enable Weave Auto Clipboard in Accessibility so copying in any app syncs straight to GNOME",
+                granted = autoClipGranted,
+                onClick = onOpenAccessibilitySettings,
+            )
+        }
+        item {
+            PermissionRow(
+                icon = Icons.Rounded.NotificationsActive,
+                title = "Notification & Inline Reply Bridge",
+                subtitle = "Mirror WhatsApp/SMS alerts to GNOME and reply inline",
+                granted = notifBridgeGranted,
+                onClick = onOpenNotifAccess,
+            )
+        }
+        item {
+            PermissionRow(
+                icon = Icons.Rounded.DoNotDisturbOn,
+                title = "Two-Way Focus / DND Sync",
+                subtitle = "Sync Linux Do Not Disturb with Android Focus mode",
+                granted = dndGranted,
+                onClick = onOpenDndAccess,
+            )
+        }
+        item {
+            val prefs = remember { ctx.getSharedPreferences("weave_prefs", android.content.Context.MODE_PRIVATE) }
+            var repoSlug by remember { mutableStateOf(prefs.getString("update_repo", "") ?: "") }
+            Card(
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Seamless App Updates (GitHub Releases)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "Enter your GitHub repo (e.g. username/weave) to download new APK releases directly without USB.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = repoSlug,
+                        onValueChange = {
+                            repoSlug = it
+                            prefs.edit().putString("update_repo", it.trim()).apply()
+                        },
+                        placeholder = { Text("username/weave") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Button(
+                        enabled = repoSlug.trim().contains("/"),
+                        onClick = {
+                            val slug = repoSlug.trim().trim('/')
+                            val url = "https://github.com/$slug/releases/latest"
+                            ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Check & Download Latest APK")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PermissionRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    granted: Boolean,
+    onClick: () -> Unit,
+) {
+    Card(
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.padding(15.dp).fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+            Column(modifier = Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            if (granted) {
+                Icon(Icons.Rounded.CheckCircle, contentDescription = "Granted", tint = Color(0xFF22C55E))
+            } else {
+                FilledTonalButton(onClick = onClick, shape = RoundedCornerShape(12.dp)) {
+                    Text("Enable")
+                }
+            }
+        }
+    }
+}

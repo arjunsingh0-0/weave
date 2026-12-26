@@ -1,0 +1,55 @@
+# Maintainer: Weave Contributors
+pkgname=weave-git
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Seamless Apple-Continuity-grade ecosystem for KDE Plasma 6, GNOME Linux, and Android"
+arch=('x86_64' 'aarch64')
+url="https://github.com/weave-linux/weave"
+license=('MIT' 'Apache-2.0')
+depends=('gtk4' 'libadwaita' 'gjs' 'fuse3')
+optdepends=(
+  'plasma-workspace: Native KDE Plasma 6 System Tray widget and Klipper clipboard bridge'
+  'dolphin: 1-click AirDrop Service Menu and Weave Devices Places integration'
+  'gnome-shell: Native GNOME Shell Quick Settings & Wayland clipboard extension'
+  'python-nautilus: 1-click AirDrop context menu in GNOME Files (Nautilus)'
+  'pipewire: Real-time Audio Relay, native call audio, and Continuity Camera support'
+)
+makedepends=('rust' 'cargo')
+
+build() {
+  cd "$startdir/../.."
+  cargo build --release --locked
+}
+
+package() {
+  cd "$startdir/../.."
+  install -Dm755 target/release/weaved "$pkgdir/usr/bin/weaved"
+  install -Dm755 target/release/weave "$pkgdir/usr/bin/weave"
+  install -Dm755 apps/weave-settings/weave-settings "$pkgdir/usr/bin/weave-settings"
+  install -Dm755 apps/weave-control/weave-control "$pkgdir/usr/bin/weave-control"
+  install -Dm644 apps/weave-settings/org.weave.Settings.desktop \
+    "$pkgdir/usr/share/applications/org.weave.Settings.desktop"
+
+  # KDE Plasma 6 System Tray Plasmoid & Dolphin Service Menu
+  install -Dm644 kde-plasmoid/org.weave.plasma/metadata.json \
+    "$pkgdir/usr/share/plasma/plasmoids/org.weave.plasma/metadata.json"
+  install -Dm644 kde-plasmoid/org.weave.plasma/contents/ui/main.qml \
+    "$pkgdir/usr/share/plasma/plasmoids/org.weave.plasma/contents/ui/main.qml"
+  install -Dm755 integrations/dolphin/weave-airdrop.desktop \
+    "$pkgdir/usr/share/kio/servicemenus/weave-airdrop.desktop"
+
+  # GNOME Shell & Nautilus
+  install -Dm644 gnome-extension/weave@weave.local/metadata.json \
+    "$pkgdir/usr/share/gnome-shell/extensions/weave@weave.local/metadata.json"
+  install -Dm644 gnome-extension/weave@weave.local/extension.js \
+    "$pkgdir/usr/share/gnome-shell/extensions/weave@weave.local/extension.js"
+  install -Dm644 gnome-extension/weave@weave.local/stylesheet.css \
+    "$pkgdir/usr/share/gnome-shell/extensions/weave@weave.local/stylesheet.css"
+
+  install -Dm644 integrations/nautilus/weave_nautilus.py \
+    "$pkgdir/usr/share/nautilus-python/extensions/weave_nautilus.py"
+
+  sed 's|%h/.local/bin/weaved|/usr/bin/weaved|g' integrations/systemd/weaved.service \
+    > "$srcdir/weaved.service"
+  install -Dm644 "$srcdir/weaved.service" "$pkgdir/usr/lib/systemd/user/weaved.service"
+}

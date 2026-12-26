@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Service
+MimeType=application/octet-stream;all/allfiles;
+Actions=SendViaWeave;
+X-KDE-Priority=TopLevel
+
+[Desktop Action SendViaWeave]
+Name=Send via Weave AirDrop
+Icon=mail-send-symbolic
+Exec=weave send %f --auto

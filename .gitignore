@@ -1,0 +1,23 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Android / Gradle build outputs
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/local.properties
+*.iml
+
+# Packaged distributables (built in CI / locally)
+/dist/
+*.deb
+*.pkg.tar.zst
+
+# Editor & OS files
+.DS_Store
+.idea/
+.vscode/
+*.swp
+__pycache__/
+*.pyc

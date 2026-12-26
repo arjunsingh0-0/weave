@@ -1,0 +1,14 @@
+[Unit]
+Description=Weave — Seamless Linux (KDE & GNOME) & Phone Continuity Daemon
+After=graphical-session.target network-online.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/weaved
+Restart=on-failure
+RestartSec=2
+Environment=RUST_LOG=weave_daemon=info,weave_protocol=info
+
+[Install]
+WantedBy=graphical-session.target

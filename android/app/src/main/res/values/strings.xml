@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_clipboard_desc">Detects Copy actions so text copied on your phone automatically syncs to your GNOME desktop via Weave Universal Clipboard.</string>
+</resources>

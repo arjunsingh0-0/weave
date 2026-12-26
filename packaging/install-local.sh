@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+echo "▶ Building Weave daemon (weaved) and CLI (weave)..."
+cargo build --release --offline --manifest-path "$ROOT_DIR/Cargo.toml"
+
+echo "▶ Installing binaries to ~/.local/bin..."
+mkdir -p "$HOME/.local/bin"
+install -m 755 "$ROOT_DIR/target/release/weaved" "$HOME/.local/bin/weaved"
+install -m 755 "$ROOT_DIR/target/release/weave" "$HOME/.local/bin/weave"
+install -m 755 "$ROOT_DIR/apps/weave-settings/weave-settings" "$HOME/.local/bin/weave-settings"
+install -m 755 "$ROOT_DIR/apps/weave-control/weave-control" "$HOME/.local/bin/weave-control"
+
+echo "▶ Installing desktop entry..."
+mkdir -p "$HOME/.local/share/applications"
+install -m 644 "$ROOT_DIR/apps/weave-settings/org.weave.Settings.desktop" \
+  "$HOME/.local/share/applications/org.weave.Settings.desktop"
+
+echo "▶ Installing systemd user service..."
+mkdir -p "$HOME/.config/systemd/user"
+install -m 644 "$ROOT_DIR/integrations/systemd/weaved.service" \
+  "$HOME/.config/systemd/user/weaved.service"
+
+# KDE Plasma 6 & Dolphin integration
+if command -v kpackagetool6 >/dev/null 2>&1 || [[ "${XDG_CURRENT_DESKTOP:-}" == *KDE* ]]; then
+  echo "▶ Installing KDE Plasma 6 System Tray widget (org.weave.plasma)..."
+  if kpackagetool6 -t Plasma/Applet -s org.weave.plasma >/dev/null 2>&1; then
+    kpackagetool6 -t Plasma/Applet -u "$ROOT_DIR/kde-plasmoid/org.weave.plasma"
+  else
+    kpackagetool6 -t Plasma/Applet -i "$ROOT_DIR/kde-plasmoid/org.weave.plasma"
+  fi
+fi
+
+echo "▶ Installing KDE Dolphin right-click AirDrop Service Menu..."
+mkdir -p "$HOME/.local/share/kio/servicemenus"
+install -m 755 "$ROOT_DIR/integrations/dolphin/weave-airdrop.desktop" \
+  "$HOME/.local/share/kio/servicemenus/weave-airdrop.desktop"
+
+# GNOME Shell & Nautilus integration
+echo "▶ Installing GNOME Shell extension (weave@weave.local)..."
+EXT_DIR="$HOME/.local/share/gnome-shell/extensions/weave@weave.local"
+mkdir -p "$EXT_DIR"
+install -m 644 "$ROOT_DIR/gnome-extension/weave@weave.local/metadata.json" "$EXT_DIR/metadata.json"
+install -m 644 "$ROOT_DIR/gnome-extension/weave@weave.local/extension.js" "$EXT_DIR/extension.js"
+install -m 644 "$ROOT_DIR/gnome-extension/weave@weave.local/stylesheet.css" "$EXT_DIR/stylesheet.css"
+
+echo "▶ Installing Nautilus AirDrop extension..."
+mkdir -p "$HOME/.local/share/nautilus-python/extensions"
+install -m 644 "$ROOT_DIR/integrations/nautilus/weave_nautilus.py" \
+  "$HOME/.local/share/nautilus-python/extensions/weave_nautilus.py"
+
+echo ""
+echo "✓ Weave installed locally (KDE Plasma 6 + GNOME)!"
+echo "Next steps:"
+echo "  1. Start/restart daemon:  systemctl --user daemon-reload && systemctl --user enable --now weaved && systemctl --user restart weaved"
+if [[ "${XDG_CURRENT_DESKTOP:-}" == *KDE* ]]; then
+  echo "  2. KDE Plasma 6 Widget:   Right-click System Tray → Configure System Tray → Entries → enable 'Weave Continuity' (or Add Widgets → Weave Continuity)"
+  echo "  3. Audio Relay firewall:  sudo ufw allow 42423/udp   (if UFW is active)"
+else
+  echo "  2. GNOME Extension:       gnome-extensions enable weave@weave.local   (re-login on Wayland if newly installed)"
+  echo "  3. Audio Relay firewall:  sudo ufw allow 42423/udp   (if UFW is active)"
+fi
+echo "  4. Open settings:         weave-settings"
+echo "  5. Check status:          weave status"

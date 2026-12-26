@@ -1,0 +1,93 @@
+name: Build & Publish Weave Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    name: Build Linux Binaries, Tarball & Ubuntu .deb
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run Rust unit & integration tests
+        run: cargo test
+
+      - name: Build release binaries
+        run: cargo build --release
+
+      - name: Package universal Linux update tarball (for auto-updater)
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          mkdir -p stage/bin stage/gnome-extension stage/kde-plasmoid
+          install -m 755 target/release/weaved stage/bin/weaved
+          install -m 755 target/release/weave stage/bin/weave
+          install -m 755 apps/weave-settings/weave-settings stage/bin/weave-settings
+          install -m 755 apps/weave-control/weave-control stage/bin/weave-control
+          cp -r gnome-extension/weave@weave.local stage/gnome-extension/
+          cp -r kde-plasmoid/org.weave.plasma stage/kde-plasmoid/
+          mkdir -p dist
+          tar -C stage -czf "dist/weave-linux-x86_64.tar.gz" .
+
+      - name: Build portable Ubuntu/Debian .deb
+        run: bash ./packaging/debian/build-deb.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-artifacts
+          path: dist/*
+
+  build-android:
+    name: Build Android Companion APK
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Assemble Android APK
+        working-directory: android
+        run: gradle assembleDebug
+
+      - name: Stage APK
+        run: |
+          mkdir -p dist
+          cp android/app/build/outputs/apk/debug/app-debug.apk dist/weave-android.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-artifacts
+          path: dist/weave-android.apk
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-linux, build-android]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: release-files
+        run: sha256sum * > SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-files/*

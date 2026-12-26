@@ -1,0 +1,542 @@
+#!/usr/bin/env -S gjs -m
+import System from 'system';
+import Adw from 'gi://Adw?version=1';
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+import Gtk from 'gi://Gtk?version=4.0';
+
+const BUS_NAME = 'org.weave.Daemon1';
+const OBJECT_PATH = '/org/weave/Daemon1';
+
+const IFACE_XML = `
+<node>
+  <interface name="org.weave.Daemon1">
+    <method name="GetLocalDevice"><arg type="s" direction="out"/></method>
+    <method name="ListDevices"><arg type="s" direction="out"/></method>
+    <method name="GetSettings"><arg type="s" direction="out"/></method>
+    <method name="UpdateSettings"><arg type="s" direction="in"/><arg type="b" direction="out"/></method>
+    <method name="ConnectPeer"><arg type="s" direction="in"/><arg type="s" direction="out"/></method>
+    <method name="RequestPair"><arg type="s" direction="in"/><arg type="s" direction="out"/></method>
+    <method name="AcceptPair"><arg type="s" direction="in"/><arg type="b" direction="out"/></method>
+    <method name="RejectPair"><arg type="s" direction="in"/><arg type="b" direction="out"/></method>
+    <method name="Unpair"><arg type="s" direction="in"/><arg type="b" direction="out"/></method>
+    <method name="RingDevice"><arg type="s" direction="in"/><arg type="b" direction="out"/></method>
+    <method name="ControlCamera">
+      <arg type="s" direction="in"/>
+      <arg type="s" direction="in"/>
+      <arg type="s" direction="in"/>
+      <arg type="b" direction="in"/>
+      <arg type="b" direction="in"/>
+      <arg type="b" direction="out"/>
+    </method>
+    <method name="RequestHotspot"><arg type="s" direction="in"/><arg type="b" direction="in"/><arg type="b" direction="out"/></method>
+    <method name="StartAudioRelay"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="b" direction="out"/></method>
+    <method name="StartAudioRelayMode"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="b" direction="out"/></method>
+    <method name="SetAudioRelayVolume"><arg type="y" direction="in"/><arg type="y" direction="out"/></method>
+    <method name="StopAudioRelay"><arg type="b" direction="out"/></method>
+    <method name="GetAudioRelayStatus"><arg type="s" direction="out"/></method>
+    <method name="CheckForUpdates"><arg type="s" direction="in"/><arg type="s" direction="out"/></method>
+    <method name="ApplyUpdate"><arg type="s" direction="in"/><arg type="s" direction="out"/></method>
+    <signal name="DevicesChanged"/>
+    <signal name="AudioRelayChanged">
+      <arg type="b" name="active"/>
+      <arg type="s" name="peer_name"/>
+      <arg type="s" name="direction"/>
+    </signal>
+  </interface>
+</node>
+`;
+
+const WeaveProxy = Gio.DBusProxy.makeProxyWrapper(IFACE_XML);
+
+class WeaveSettingsApp {
+    constructor() {
+        this._app = new Adw.Application({
+            application_id: 'org.weave.Settings',
+            flags: Gio.ApplicationFlags.DEFAULT_FLAGS,
+        });
+        this._app.connect('activate', () => this._onActivate());
+        this._settings = null;
+        this._proxy = null;
+    }
+
+    run(argv) {
+        return this._app.run(argv);
+    }
+
+    _onActivate() {
+        if (this._window) {
+            this._window.present();
+            return;
+        }
+
+        this._toastOverlay = new Adw.ToastOverlay();
+        const toolbarView = new Adw.ToolbarView();
+
+        const header = new Adw.HeaderBar({
+            title_widget: new Adw.WindowTitle({
+                title: 'Weave',
+                subtitle: 'Linux (KDE & GNOME) & Phone Continuity',
+            }),
+        });
+        const refreshBtn = new Gtk.Button({
+            icon_name: 'view-refresh-symbolic',
+            tooltip_text: 'Refresh Devices',
+        });
+        refreshBtn.connect('clicked', () => this._refreshAll());
+        header.pack_end(refreshBtn);
+        toolbarView.add_top_bar(header);
+
+        const page = new Adw.PreferencesPage();
+
+        // 1. This Device
+        this._localGroup = new Adw.PreferencesGroup({
+            title: 'This Device',
+            description: 'Zero-config encrypted mesh identity (Ed25519 + X25519 + ChaCha20-Poly1305)',
+        });
+        this._localRow = new Adw.ActionRow({
+            title: 'Connecting to weaved…',
+            subtitle: 'Start with: systemctl --user start weaved',
+            use_markup: false,
+        });
+        this._localIcon = new Gtk.Image({icon_name: 'laptop-symbolic'});
+        this._localRow.add_prefix(this._localIcon);
+        this._localGroup.add(this._localRow);
+        page.add(this._localGroup);
+
+        // 2. Trusted & Nearby Mesh
+        this._devicesGroup = new Adw.PreferencesGroup({
+            title: 'Trusted &amp; Nearby Mesh',
+            description: 'Connected phones appear natively inside Dolphin &amp; GNOME Files under "Weave Devices"',
+        });
+        this._audioBannerRow = new Adw.ActionRow({
+            title: 'Audio Relay Active',
+            subtitle: '',
+            visible: false,
+            use_markup: false,
+        });
+        this._audioBannerRow.add_prefix(new Gtk.Image({icon_name: 'audio-speakers-symbolic'}));
+        const audioCtrlBox = new Gtk.Box({spacing: 8, valign: Gtk.Align.CENTER});
+        this._audioVolScale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 150, 5);
+        this._audioVolScale.set_size_request(130, -1);
+        this._audioVolScale.set_value(100);
+        this._audioVolScale.set_draw_value(true);
+        this._audioVolScale.connect('value-changed', () => {
+            if (this._updatingAudioSlider || !this._proxy)
+                return;
+            const v = Math.round(this._audioVolScale.get_value());
+            this._proxy.SetAudioRelayVolumeRemote(v, () => {});
+        });
+        const stopAudioBtn = new Gtk.Button({
+            label: 'Stop',
+            valign: Gtk.Align.CENTER,
+            css_classes: ['destructive-action'],
+        });
+        stopAudioBtn.connect('clicked', () => {
+            this._proxy?.StopAudioRelayRemote(() => {
+                this._toast('Audio Relay stopped — restored default speaker');
+                this._refreshAudioStatus();
+            });
+        });
+        audioCtrlBox.append(this._audioVolScale);
+        audioCtrlBox.append(stopAudioBtn);
+        this._audioBannerRow.add_suffix(audioCtrlBox);
+        this._devicesGroup.add(this._audioBannerRow);
+
+        this._audioModeModel = Gtk.StringList.new([
+            'Peer Only (Silence PC + Control Volume)',
+            'Both Devices (PC + Peer Simultaneously)',
+            'Per-App Virtual Output Device',
+        ]);
+        this._audioModeValues = ['exclusive', 'both', 'virtual_only'];
+        this._audioModeRow = new Adw.ComboRow({
+            title: 'Audio Relay Output Mode',
+            subtitle: 'Choose whether audio switches exclusively to your phone/peer or plays on both',
+            model: this._audioModeModel,
+            use_markup: false,
+        });
+        this._audioModeRow.connect('notify::selected', () => {
+            if (this._loadingSettings || !this._settings || !this._proxy)
+                return;
+            const idx = this._audioModeRow.selected;
+            this._settings.audio_relay_mode = this._audioModeValues[idx] || 'exclusive';
+            this._proxy.UpdateSettingsRemote(JSON.stringify(this._settings), () => {
+                this._toast(`Audio Relay mode: ${this._settings.audio_relay_mode}`);
+            });
+        });
+        this._devicesGroup.add(this._audioModeRow);
+        this._deviceRows = [];
+        page.add(this._devicesGroup);
+
+        // 3. Weave Account Key (BLE & Routerless P2P Continuity) + Direct Connect
+        const meshGroup = new Adw.PreferencesGroup({
+            title: 'Mesh Account &amp; Direct Link',
+            description: 'Use the same Mesh Passphrase on your devices for Apple-style BLE discovery &amp; routerless P2P',
+        });
+        this._accountKeyRow = new Adw.EntryRow({
+            title: 'Weave Mesh Passphrase (Optional)',
+            show_apply_button: true,
+        });
+        this._accountKeyRow.connect('apply', () => {
+            if (!this._settings || !this._proxy)
+                return;
+            const key = this._accountKeyRow.get_text().trim();
+            this._settings.mesh_account_key = key.length > 0 ? key : null;
+            this._proxy.UpdateSettingsRemote(JSON.stringify(this._settings), (_r, err) => {
+                this._toast(err ? `Save failed: ${err.message}` : 'Mesh Account Key updated for BLE Continuity');
+            });
+        });
+        meshGroup.add(this._accountKeyRow);
+
+        const connectRow = new Adw.EntryRow({
+            title: 'Direct Peer Address (host:port)',
+            show_apply_button: true,
+        });
+        connectRow.connect('apply', () => {
+            const addr = connectRow.get_text().trim();
+            if (!addr || !this._proxy)
+                return;
+            this._proxy.ConnectPeerRemote(addr, (_res, err) => {
+                if (err)
+                    this._toast(`Connect failed: ${err.message}`);
+                else
+                    this._toast(`Connected to ${addr}`);
+                this._refreshAll();
+            });
+        });
+        meshGroup.add(connectRow);
+        page.add(meshGroup);
+
+        // 3b. Seamless Auto-Updates (GitHub Releases)
+        const updateGroup = new Adw.PreferencesGroup({
+            title: 'Seamless Updates (GitHub Releases)',
+            description: 'Update Weave across CachyOS, Ubuntu, and Android without manual reinstalls',
+        });
+        this._updateRepoRow = new Adw.EntryRow({
+            title: 'GitHub Repository (e.g. username/weave)',
+            show_apply_button: true,
+        });
+        this._updateRepoRow.connect('apply', () => {
+            if (!this._settings || !this._proxy)
+                return;
+            const repo = this._updateRepoRow.get_text().trim();
+            this._settings.update_repo = repo.length > 0 ? repo : null;
+            this._proxy.UpdateSettingsRemote(JSON.stringify(this._settings), (_r, err) => {
+                this._toast(err ? `Save failed: ${err.message}` : 'GitHub update repo saved');
+            });
+        });
+        updateGroup.add(this._updateRepoRow);
+
+        const updateActionRow = new Adw.ActionRow({
+            title: 'Weave Updater',
+            subtitle: 'Checks GitHub Releases and hot-swaps binaries + extensions automatically',
+            use_markup: false,
+        });
+        const updBtnBox = new Gtk.Box({spacing: 6, valign: Gtk.Align.CENTER});
+        const checkUpdBtn = new Gtk.Button({label: 'Check'});
+        checkUpdBtn.connect('clicked', () => {
+            const repo = this._updateRepoRow.get_text().trim();
+            this._proxy?.CheckForUpdatesRemote(repo, ([raw], err) => {
+                if (err) {
+                    this._toast(err.message);
+                    return;
+                }
+                try {
+                    const info = JSON.parse(raw);
+                    this._toast(info.update_available
+                        ? `Update v${info.latest_version} available (current v${info.current_version})`
+                        : `Up to date (v${info.current_version})`);
+                } catch (_e) {}
+            });
+        });
+        const installUpdBtn = new Gtk.Button({label: 'Update Now', css_classes: ['suggested-action']});
+        installUpdBtn.connect('clicked', () => {
+            const repo = this._updateRepoRow.get_text().trim();
+            this._toast('Downloading latest Weave release…');
+            this._proxy?.ApplyUpdateRemote(repo, ([msg], err) => {
+                this._toast(err ? `Update failed: ${err.message}` : msg);
+            });
+        });
+        updBtnBox.append(checkUpdBtn);
+        updBtnBox.append(installUpdBtn);
+        updateActionRow.add_suffix(updBtnBox);
+        updateGroup.add(updateActionRow);
+        page.add(updateGroup);
+
+        // 4. Continuity Features
+        this._featuresGroup = new Adw.PreferencesGroup({
+            title: 'Continuity Features',
+            description: 'All toggles apply instantaneously across KDE Plasma, GNOME Shell, and your trusted mesh',
+        });
+        this._switches = {};
+        const defs = [
+            ['clipboard_sync', 'Universal Clipboard', 'Sync text, screenshots, and 2FA codes across Phone, CachyOS (KDE) & Ubuntu (GNOME)'],
+            ['airdrop_auto_accept', 'Auto-Accept AirDrop from Trusted Devices', 'Save incoming files directly to ~/Downloads/Weave without prompting'],
+            ['handoff_sync', 'App Handoff', 'Show active peer tabs & activities in Plasma notifications & GNOME Top Bar for 1-click resume'],
+            ['focus_sync', 'Two-Way Focus / Do Not Disturb Sync', 'Mirror Do Not Disturb state automatically across all paired devices'],
+            ['notifications_sync', 'Unified Notifications & Inline Reply', 'Receive phone notifications and reply inline from Linux'],
+            ['calls_audio', 'Native Calls & PipeWire Audio', 'Answer phone calls on Linux with MPRIS media pause & headset routing'],
+            ['continuity_camera', 'Continuity Camera & Mic', 'Mount phone rear camera as a native virtual webcam (1080p/4K, auto-rotates upright)'],
+            ['instant_hotspot', 'Instant Hotspot & Routerless P2P', 'Wake phone hotspot or direct Wi-Fi P2P link'],
+            ['proximity_unlock', 'Proximity Auto-Unlock & Walk-Away Lock', 'BLE RSSI & cryptographic proximity verification for KDE & GNOME lock screens'],
+        ];
+
+        for (const [key, title, subtitle] of defs) {
+            const row = new Adw.SwitchRow({title, subtitle, active: true, use_markup: false});
+            row.connect('notify::active', () => this._saveFeatureToggle(key, row.active));
+            this._switches[key] = row;
+            this._featuresGroup.add(row);
+        }
+        page.add(this._featuresGroup);
+
+        toolbarView.set_content(page);
+        this._toastOverlay.set_child(toolbarView);
+
+        this._window = new Adw.ApplicationWindow({
+            application: this._app,
+            default_width: 780,
+            default_height: 800,
+            content: this._toastOverlay,
+        });
+
+        this._initDbus();
+        this._window.present();
+    }
+
+    _initDbus() {
+        this._proxy = new WeaveProxy(
+            Gio.DBus.session,
+            BUS_NAME,
+            OBJECT_PATH,
+            (_proxy, err) => {
+                if (err) {
+                    this._toast('weaved daemon is not running');
+                    return;
+                }
+                this._refreshAll();
+            }
+        );
+        this._proxy.connectSignal('DevicesChanged', () => this._refreshDevices());
+        this._proxy.connectSignal('AudioRelayChanged', () => this._refreshAudioStatus());
+    }
+
+    _refreshAudioStatus() {
+        if (!this._proxy || !this._proxy.g_name_owner)
+            return;
+        this._proxy.GetAudioRelayStatusRemote(([raw], err) => {
+            if (err)
+                return;
+            try {
+                const st = JSON.parse(raw);
+                if (st.active) {
+                    const modeLbl = st.mode === 'both' ? 'Both Devices' : st.mode === 'virtual_only' ? 'Per-App Sink' : 'Peer Only';
+                    this._audioBannerRow.subtitle = st.direction === 'send_to_peer'
+                        ? `Playing PC audio on ${st.peer_name} (${modeLbl})`
+                        : `Playing live audio from ${st.peer_name} on PipeWire`;
+                    this._updatingAudioSlider = true;
+                    this._audioVolScale.set_value(st.volume_percent ?? 100);
+                    this._updatingAudioSlider = false;
+                    this._audioBannerRow.visible = true;
+                } else {
+                    this._audioBannerRow.visible = false;
+                }
+            } catch (_e) {}
+        });
+    }
+
+    _refreshAll() {
+        if (!this._proxy || !this._proxy.g_name_owner)
+            return;
+
+        this._proxy.GetLocalDeviceRemote(([raw], err) => {
+            if (err)
+                return;
+            try {
+                const dev = JSON.parse(raw);
+                const bat = dev.battery_percent != null ? ` • Battery ${dev.battery_percent}%` : '';
+                this._localRow.title = dev.device_name;
+                this._localRow.subtitle = `${dev.os_name}${bat} • ID ${dev.device_id.slice(0, 8)}`;
+                this._localIcon.icon_name = dev.kind === 'desktop' ? 'computer-symbolic' : 'laptop-symbolic';
+            } catch (_e) {}
+        });
+
+        this._proxy.GetSettingsRemote(([raw], err) => {
+            if (err)
+                return;
+            try {
+                this._settings = JSON.parse(raw);
+                this._loadingSettings = true;
+                for (const [key, row] of Object.entries(this._switches)) {
+                    if (key in this._settings)
+                        row.active = Boolean(this._settings[key]);
+                }
+                if (this._settings.mesh_account_key)
+                    this._accountKeyRow.set_text(this._settings.mesh_account_key);
+                if (this._settings.update_repo)
+                    this._updateRepoRow.set_text(this._settings.update_repo);
+                if (this._settings.audio_relay_mode) {
+                    const idx = this._audioModeValues.indexOf(this._settings.audio_relay_mode);
+                    if (idx >= 0)
+                        this._audioModeRow.selected = idx;
+                }
+                this._loadingSettings = false;
+            } catch (_e) {}
+        });
+
+        this._refreshDevices();
+        this._refreshAudioStatus();
+    }
+
+    _refreshDevices() {
+        if (!this._proxy || !this._proxy.g_name_owner)
+            return;
+
+        this._proxy.ListDevicesRemote(([raw], err) => {
+            if (err)
+                return;
+            for (const r of this._deviceRows)
+                this._devicesGroup.remove(r);
+            this._deviceRows = [];
+
+            let devices = [];
+            try {
+                devices = JSON.parse(raw);
+            } catch (_e) {}
+
+            if (devices.length === 0) {
+                const empty = new Adw.ActionRow({
+                    title: 'No nearby devices found yet',
+                    subtitle: 'Ensure Weave is running on your Ubuntu desktop or Android phone.',
+                    use_markup: false,
+                });
+                this._devicesGroup.add(empty);
+                this._deviceRows.push(empty);
+                return;
+            }
+
+            for (const dev of devices) {
+                const bat = dev.battery_percent != null ? ` • ${dev.battery_percent}%` : '';
+                const state = dev.connected && dev.trusted
+                    ? 'Connected • E2EE'
+                    : dev.pairing_pending
+                        ? `Pairing requested • Verify [${dev.sas_code ?? ''}]`
+                        : dev.trusted
+                            ? 'Trusted • Offline'
+                            : 'Nearby • Unpaired';
+
+                const row = new Adw.ActionRow({
+                    title: dev.device_name,
+                    subtitle: `${dev.os_name}${bat} — ${state}`,
+                    use_markup: false,
+                });
+                const icon = dev.kind === 'phone' ? 'phone-symbolic' : dev.kind === 'desktop' ? 'computer-symbolic' : 'laptop-symbolic';
+                row.add_prefix(new Gtk.Image({icon_name: icon}));
+
+                const btnBox = new Gtk.Box({spacing: 6, valign: Gtk.Align.CENTER});
+                if (dev.pairing_pending) {
+                    const acceptBtn = new Gtk.Button({label: 'Trust', css_classes: ['suggested-action']});
+                    acceptBtn.connect('clicked', () => {
+                        this._proxy.AcceptPairRemote(dev.device_id, () => {
+                            this._toast(`Trusted ${dev.device_name}`);
+                            this._refreshDevices();
+                        });
+                    });
+                    const rejectBtn = new Gtk.Button({label: 'Decline'});
+                    rejectBtn.connect('clicked', () => {
+                        this._proxy.RejectPairRemote(dev.device_id, () => this._refreshDevices());
+                    });
+                    btnBox.append(acceptBtn);
+                    btnBox.append(rejectBtn);
+                } else if (!dev.trusted) {
+                    const pairBtn = new Gtk.Button({label: 'Pair', css_classes: ['suggested-action']});
+                    pairBtn.connect('clicked', () => {
+                        this._proxy.RequestPairRemote(dev.device_id, ([sas], err2) => {
+                            if (err2)
+                                this._toast(`Pair error: ${err2.message}`);
+                            else
+                                this._toast(`Verify code [${sas}] on ${dev.device_name}`);
+                        });
+                    });
+                    btnBox.append(pairBtn);
+                } else {
+                    if (dev.connected) {
+                        const filesBtn = new Gtk.Button({label: 'Files'});
+                        filesBtn.connect('clicked', () => {
+                            const target = `${GLib.get_home_dir()}/Weave/${dev.device_name}/Photos`;
+                            const fallback = `${GLib.get_home_dir()}/Weave`;
+                            const openPath = GLib.file_test(target, GLib.FileTest.EXISTS) ? target : fallback;
+                            Gio.Subprocess.new(['xdg-open', openPath], Gio.SubprocessFlags.NONE);
+                        });
+                        btnBox.append(filesBtn);
+
+                        const audioBtn = new Gtk.Button({
+                            label: 'Audio',
+                            tooltip_text: `Play this PC's audio on ${dev.device_name}`,
+                        });
+                        audioBtn.connect('clicked', () => {
+                            const mode = this._settings?.audio_relay_mode || 'exclusive';
+                            this._proxy.StartAudioRelayModeRemote(dev.device_id, 'send_to_peer', mode, (_r, e) => {
+                                this._toast(e ? `Audio Relay error: ${e.message}` : `Playing PC audio on ${dev.device_name} (${mode})`);
+                                this._refreshAudioStatus();
+                            });
+                        });
+                        btnBox.append(audioBtn);
+
+                        if (dev.kind !== 'phone') {
+                            const ctrlBtn = new Gtk.Button({
+                                label: 'Mouse & KB',
+                                tooltip_text: `Share mouse & keyboard with ${dev.device_name} (Ctrl+Alt+Esc to return)`,
+                            });
+                            ctrlBtn.connect('clicked', () => {
+                                Gio.Subprocess.new(['weave-control', dev.device_id, dev.device_name], Gio.SubprocessFlags.NONE);
+                            });
+                            btnBox.append(ctrlBtn);
+                        }
+
+                        const camBtn = new Gtk.Button({label: dev.kind === 'phone' ? 'Cam' : 'Webcam'});
+                        camBtn.connect('clicked', () => {
+                            this._proxy.ControlCameraRemote(dev.device_id, 'start', 'rear_wide', false, true, (_r, e) => {
+                                this._toast(e ? `Camera error: ${e.message}` : `Camera sharing started from ${dev.device_name}`);
+                            });
+                        });
+                        btnBox.append(camBtn);
+                        const ringBtn = new Gtk.Button({label: 'Ring'});
+                        ringBtn.connect('clicked', () => {
+                            this._proxy.RingDeviceRemote(dev.device_id, () => this._toast(`Ringing ${dev.device_name}`));
+                        });
+                        btnBox.append(ringBtn);
+                    }
+                    const unpairBtn = new Gtk.Button({label: 'Unpair', css_classes: ['destructive-action']});
+                    unpairBtn.connect('clicked', () => {
+                        this._proxy.UnpairRemote(dev.device_id, () => {
+                            this._toast(`Unpaired ${dev.device_name}`);
+                            this._refreshDevices();
+                        });
+                    });
+                    btnBox.append(unpairBtn);
+                }
+
+                row.add_suffix(btnBox);
+                this._devicesGroup.add(row);
+                this._deviceRows.push(row);
+            }
+        });
+    }
+
+    _saveFeatureToggle(key, active) {
+        if (this._loadingSettings || !this._settings || !this._proxy)
+            return;
+        this._settings[key] = active;
+        this._proxy.UpdateSettingsRemote(JSON.stringify(this._settings), (_res, err) => {
+            if (err)
+                this._toast(`Failed to save setting: ${err.message}`);
+        });
+    }
+
+    _toast(msg) {
+        this._toastOverlay?.add_toast(new Adw.Toast({title: msg, timeout: 3}));
+    }
+}
+
+const app = new WeaveSettingsApp();
+app.run([System.programInvocationName, ...ARGV]);

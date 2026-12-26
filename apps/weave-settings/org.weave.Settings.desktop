@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Weave
+Comment=Seamless GNOME & Phone Continuity Settings
+Exec=weave-settings
+Icon=network-wireless-signal-excellent-symbolic
+Terminal=false
+Type=Application
+Categories=Settings;System;Network;GTK;
+Keywords=weave;continuity;airdrop;clipboard;phone;handoff;
+StartupNotify=true
