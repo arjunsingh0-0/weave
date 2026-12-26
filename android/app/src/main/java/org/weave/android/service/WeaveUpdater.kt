@@ -24,9 +24,14 @@ object WeaveUpdater {
 
     private const val PREFS = "weave_prefs"
 
+    const val DEFAULT_UPDATE_REPO = "arjunsingh0-0/weave"
+
     fun checkLatestRelease(context: Context, repoOverride: String? = null): AndroidUpdateInfo? {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val repo = (repoOverride ?: prefs.getString("update_repo", "") ?: "").trim().trim('/')
+        val saved = prefs.getString("update_repo", null)?.trim().orEmpty()
+        val repo = (repoOverride?.trim()?.takeIf { it.isNotEmpty() }
+            ?: saved.takeIf { it.isNotEmpty() }
+            ?: DEFAULT_UPDATE_REPO).trim('/')
         if (repo.isEmpty() || !repo.contains('/')) return null
 
         val conn = (URL("https://api.github.com/repos/$repo/releases/latest").openConnection() as HttpURLConnection).apply {

@@ -1098,7 +1098,7 @@ private fun SetupTab(
         }
         item {
             val prefs = remember { ctx.getSharedPreferences("weave_prefs", android.content.Context.MODE_PRIVATE) }
-            var repoSlug by remember { mutableStateOf(prefs.getString("update_repo", "") ?: "") }
+            var repoSlug by remember { mutableStateOf(prefs.getString("update_repo", null) ?: "arjunsingh0-0/weave") }
             Card(
                 shape = RoundedCornerShape(18.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
