@@ -426,8 +426,8 @@ class WeaveSettingsApp {
 
         this._window = new Adw.ApplicationWindow({
             application: this._app,
-            default_width: 780,
-            default_height: 800,
+            default_width: 900,
+            default_height: 820,
             content: this._toastOverlay,
         });
 
@@ -628,6 +628,8 @@ class WeaveSettingsApp {
                 const row = new Adw.ActionRow({
                     title: dev.device_name,
                     subtitle: `${dev.os_name}${bat} — ${state}`,
+                    title_lines: 1,
+                    subtitle_lines: 1,
                     use_markup: false,
                 });
                 const icon = dev.kind === 'phone' ? 'phone-symbolic' : dev.kind === 'desktop' ? 'computer-symbolic' : 'laptop-symbolic';

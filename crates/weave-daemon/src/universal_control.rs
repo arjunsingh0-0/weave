@@ -217,13 +217,6 @@ struct ActiveRemoteClient {
 
 /// Complete Deskflow-style Seamless Mouse & Keyboard Sharing engine for Wayland
 /// (KDE Plasma 6 + GNOME Wayland).
-///
-/// - **Server role**: Places an invisible Wayland `InputCapture` pointer barrier on the chosen
-///   physical screen edge (`top`, `bottom`, `left`, `right`). Gliding your mouse across that edge
-///   seamlessly streams hardware mouse & keyboard via `libei.so.1` over Weave's E2EE mesh!
-/// - **Client role**: Opens a persistent Wayland `RemoteDesktop` portal session, injects incoming
-///   pointer/scroll/keyboard events, tracks cursor bounds, and automatically sends `leave` when
-///   you glide back across the return edge so your cursor glides right back onto the Server PC!
 pub struct UniversalControlEngine {
     server: Mutex<Option<ActiveCaptureServer>>,
     client: Mutex<Option<ActiveRemoteClient>>,
@@ -254,41 +247,41 @@ impl UniversalControlEngine {
             .context("failed to connect to session D-Bus for InputCapture portal")?;
         let proxy = zbus::Proxy::new(&conn, PORTAL_BUS, PORTAL_PATH, PORTAL_IC_IFACE).await?;
 
-        // 1. CreateSession (capabilities = 3: Keyboard(1) | Pointer(2))
+        // 1. CreateSession (pre-subscribe to Request::Response BEFORE invoking to eliminate race!)
         let req_tok = format!("weave_ic_cs_{}", Uuid::new_v4().simple());
         let sess_tok = format!("weave_ic_sess_{}", Uuid::new_v4().simple());
+        let mut resp1 = subscribe_portal_request(&conn, &req_tok).await?;
+
         let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
         opts.insert("handle_token", Value::from(req_tok.as_str()));
         opts.insert("session_handle_token", Value::from(sess_tok.as_str()));
         opts.insert("capabilities", Value::from(3u32));
 
-        let req_path: OwnedObjectPath = proxy.call("CreateSession", &("", opts)).await?;
-        let (code, results) = wait_portal_response(&conn, &req_path).await?;
+        let _req_path: OwnedObjectPath = proxy.call("CreateSession", &("", opts)).await?;
+        let (code, results) = recv_portal_response(&mut resp1).await?;
         if code != 0 {
             return Err(anyhow!(
-                "InputCapture CreateSession declined or unavailable (code {code})"
+                "InputCapture permission declined or unavailable (code {code})"
             ));
         }
-        let session_str: String = results
-            .get("session_handle")
-            .and_then(|v| v.downcast_ref::<String>().ok())
-            .ok_or_else(|| anyhow!("InputCapture portal did not return session_handle"))?;
-        let session_path = OwnedObjectPath::try_from(session_str)?;
+        let session_path = extract_session_path(&results)?;
+        info!("InputCapture session created: {session_path}");
 
         // 2. GetZones -> discover exact monitor bounding box
         let req_tok2 = format!("weave_ic_gz_{}", Uuid::new_v4().simple());
+        let mut resp2 = subscribe_portal_request(&conn, &req_tok2).await?;
         let mut opts2: HashMap<&str, Value<'_>> = HashMap::new();
         opts2.insert("handle_token", Value::from(req_tok2.as_str()));
-        let req_path2: OwnedObjectPath = proxy
+        let _req_path2: OwnedObjectPath = proxy
             .call("GetZones", &(ObjectPath::from(session_path.clone()), opts2))
             .await?;
-        let (code2, res2) = wait_portal_response(&conn, &req_path2).await?;
+        let (code2, res2) = recv_portal_response(&mut resp2).await?;
         if code2 != 0 {
             return Err(anyhow!("InputCapture GetZones failed (code {code2})"));
         }
         let zone_set: u32 = res2
             .get("zone_set")
-            .and_then(|v| v.downcast_ref::<u32>().ok())
+            .and_then(|v| u32::try_from(v.clone()).ok())
             .unwrap_or(0);
         let bounds = extract_zones_bounds(&res2).unwrap_or_default();
         info!(
@@ -299,6 +292,7 @@ impl UniversalControlEngine {
         // 3. SetPointerBarriers on the chosen physical screen edge!
         let barrier_pos = compute_edge_barrier(bounds, &edge);
         let req_tok3 = format!("weave_ic_sb_{}", Uuid::new_v4().simple());
+        let mut resp3 = subscribe_portal_request(&conn, &req_tok3).await?;
         let mut opts3: HashMap<&str, Value<'_>> = HashMap::new();
         opts3.insert("handle_token", Value::from(req_tok3.as_str()));
 
@@ -307,7 +301,7 @@ impl UniversalControlEngine {
         barrier_map.insert("position", Value::from(barrier_pos));
         let barriers = vec![barrier_map];
 
-        let req_path3: OwnedObjectPath = proxy
+        let _req_path3: OwnedObjectPath = proxy
             .call(
                 "SetPointerBarriers",
                 &(
@@ -318,13 +312,11 @@ impl UniversalControlEngine {
                 ),
             )
             .await?;
-        let (code3, res3) = wait_portal_response(&conn, &req_path3).await?;
+        let (code3, res3) = recv_portal_response(&mut resp3).await?;
         if code3 != 0 {
             return Err(anyhow!("SetPointerBarriers failed (code {code3})"));
         }
-        if let Some(failed) = res3.get("failed_barriers") {
-            debug!("SetPointerBarriers failed_barriers={failed:?}");
-        }
+        info!("SetPointerBarriers succeeded for edge='{edge}' pos={barrier_pos:?} res={res3:?}");
 
         // 4. ConnectToEIS -> attach libei receiver thread!
         let empty_opts: HashMap<&str, Value<'_>> = HashMap::new();
@@ -341,7 +333,6 @@ impl UniversalControlEngine {
         let capturing = Arc::new(AtomicBool::new(false));
         let activation_id = Arc::new(AtomicU32::new(0));
 
-        // Channel for emergency hotkey release from libei thread -> async D-Bus Release
         let (release_tx, mut release_rx) = mpsc::channel::<()>(4);
 
         let ei_running = Arc::clone(&running);
@@ -391,10 +382,10 @@ impl UniversalControlEngine {
                     Some(sig) = act_stream.next() => {
                         if let Ok((_sp, map)) = sig.body().deserialize::<(OwnedObjectPath, HashMap<String, OwnedValue>)>() {
                             let aid = map.get("activation_id")
-                                .and_then(|v| v.downcast_ref::<u32>().ok())
+                                .and_then(|v| u32::try_from(v.clone()).ok())
                                 .unwrap_or(0);
                             let (cx, cy) = map.get("cursor_position")
-                                .and_then(|v| v.downcast_ref::<(f64, f64)>().ok())
+                                .and_then(|v| <(f64, f64)>::try_from(v.clone()).ok())
                                 .unwrap_or((bounds.width as f64 / 2.0, bounds.height as f64 / 2.0));
                             let pos_norm = normalize_edge_pos(bounds, &sig_edge, cx, cy);
                             sig_act_id.store(aid, Ordering::SeqCst);
@@ -546,45 +537,47 @@ impl UniversalControlEngine {
             .context("failed to connect to session D-Bus for RemoteDesktop portal")?;
         let proxy = zbus::Proxy::new(&conn, PORTAL_BUS, PORTAL_PATH, PORTAL_RD_IFACE).await?;
 
+        // 1. CreateSession
         let req_tok = format!("weave_rd_cs_{}", Uuid::new_v4().simple());
         let sess_tok = format!("weave_rd_sess_{}", Uuid::new_v4().simple());
+        let mut resp1 = subscribe_portal_request(&conn, &req_tok).await?;
         let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
         opts.insert("handle_token", Value::from(req_tok.as_str()));
         opts.insert("session_handle_token", Value::from(sess_tok.as_str()));
 
-        let req_path: OwnedObjectPath = proxy.call("CreateSession", &(opts,)).await?;
-        let (code, results) = wait_portal_response(&conn, &req_path).await?;
+        let _req_path: OwnedObjectPath = proxy.call("CreateSession", &(opts,)).await?;
+        let (code, results) = recv_portal_response(&mut resp1).await?;
         if code != 0 {
             return Err(anyhow!("RemoteDesktop CreateSession failed (code {code})"));
         }
-        let session_handle_str: String = results
-            .get("session_handle")
-            .and_then(|v| v.downcast_ref::<String>().ok())
-            .ok_or_else(|| anyhow!("portal did not return session_handle"))?;
-        let session_path = OwnedObjectPath::try_from(session_handle_str)?;
+        let session_path = extract_session_path(&results)?;
 
+        // 2. SelectDevices
         let req_tok2 = format!("weave_rd_sd_{}", Uuid::new_v4().simple());
+        let mut resp2 = subscribe_portal_request(&conn, &req_tok2).await?;
         let mut opts2: HashMap<&str, Value<'_>> = HashMap::new();
         opts2.insert("handle_token", Value::from(req_tok2.as_str()));
         opts2.insert("types", Value::from(3u32));
         opts2.insert("persist_mode", Value::from(2u32));
 
-        let req_path2: OwnedObjectPath = proxy
+        let _req_path2: OwnedObjectPath = proxy
             .call("SelectDevices", &(ObjectPath::from(session_path.clone()), opts2))
             .await?;
-        let (code2, _) = wait_portal_response(&conn, &req_path2).await?;
+        let (code2, _) = recv_portal_response(&mut resp2).await?;
         if code2 != 0 {
             return Err(anyhow!("RemoteDesktop SelectDevices failed (code {code2})"));
         }
 
+        // 3. Start (triggers one-time GNOME/KDE Remote Desktop allow dialog)
         let req_tok3 = format!("weave_rd_st_{}", Uuid::new_v4().simple());
+        let mut resp3 = subscribe_portal_request(&conn, &req_tok3).await?;
         let mut opts3: HashMap<&str, Value<'_>> = HashMap::new();
         opts3.insert("handle_token", Value::from(req_tok3.as_str()));
 
-        let req_path3: OwnedObjectPath = proxy
+        let _req_path3: OwnedObjectPath = proxy
             .call("Start", &(ObjectPath::from(session_path.clone()), "", opts3))
             .await?;
-        let (code3, _) = wait_portal_response(&conn, &req_path3).await?;
+        let (code3, _) = recv_portal_response(&mut resp3).await?;
         if code3 != 0 {
             return Err(anyhow!("RemoteDesktop permission declined by user (code {code3})"));
         }
@@ -900,7 +893,6 @@ fn run_libei_receiver_loop(
                         } else if key == KEY_LEFTALT || key == KEY_RIGHTALT {
                             alt_down = press;
                         }
-                        // Emergency release: ScrollLock OR Ctrl+Alt+Esc
                         if press && (key == KEY_SCROLLLOCK || (ctrl_down && alt_down && key == KEY_ESC)) {
                             let _ = release_tx.try_send(());
                         } else {
@@ -920,6 +912,23 @@ fn run_libei_receiver_loop(
         }
         (libei.ei_unref)(ei);
     }
+}
+
+/// Properly extracts `session_handle` whether the portal returns `ObjectPath` (`o`) OR `Str` (`s`).
+fn extract_session_path(results: &HashMap<String, OwnedValue>) -> Result<OwnedObjectPath> {
+    let val = results.get("session_handle").ok_or_else(|| {
+        anyhow!(
+            "portal did not return session_handle (keys={:?})",
+            results.keys().collect::<Vec<_>>()
+        )
+    })?;
+    if let Ok(p) = OwnedObjectPath::try_from(val.clone()) {
+        return Ok(p);
+    }
+    if let Ok(s) = String::try_from(val.clone()) {
+        return Ok(OwnedObjectPath::try_from(s)?);
+    }
+    Err(anyhow!("unexpected session_handle type: {val:?}"))
 }
 
 fn extract_zones_bounds(map: &HashMap<String, OwnedValue>) -> Option<ScreenRect> {
@@ -1008,20 +1017,31 @@ async fn detect_primary_screen_size() -> (f64, f64) {
     (1920.0, 1080.0)
 }
 
-async fn wait_portal_response(
+/// Pre-subscribes to the predictable Freedesktop Portal `Request::Response` signal path
+/// BEFORE calling the portal method (eliminates race conditions on fast responses!).
+async fn subscribe_portal_request(
     conn: &Connection,
-    req_path: &OwnedObjectPath,
+    handle_token: &str,
+) -> Result<zbus::proxy::SignalStream<'static>> {
+    let unique = conn
+        .unique_name()
+        .ok_or_else(|| anyhow!("D-Bus connection has no unique name"))?;
+    let sender = unique.as_str().trim_start_matches(':').replace('.', "_");
+    let req_path = format!("/org/freedesktop/portal/desktop/request/{sender}/{handle_token}");
+    let req_proxy = zbus::Proxy::new(conn, PORTAL_BUS, req_path, PORTAL_REQ_IFACE).await?;
+    Ok(req_proxy.receive_signal("Response").await?)
+}
+
+async fn recv_portal_response(
+    stream: &mut zbus::proxy::SignalStream<'static>,
 ) -> Result<(u32, HashMap<String, OwnedValue>)> {
-    let req_proxy =
-        zbus::Proxy::new(conn, PORTAL_BUS, req_path.as_str(), PORTAL_REQ_IFACE).await?;
-    let mut stream = req_proxy.receive_signal("Response").await?;
-    let msg = tokio::time::timeout(std::time::Duration::from_secs(45), stream.next())
+    let msg = tokio::time::timeout(std::time::Duration::from_secs(60), stream.next())
         .await
         .context("timed out waiting for Wayland portal approval")?
         .ok_or_else(|| anyhow!("portal response stream ended"))?;
     let (code, map): (u32, HashMap<String, OwnedValue>) = msg.body().deserialize()?;
     if code != 0 {
-        warn!("portal request {req_path} returned status {code}");
+        warn!("portal request returned status {code}");
     }
     Ok((code, map))
 }
