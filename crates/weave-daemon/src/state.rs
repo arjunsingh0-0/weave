@@ -817,6 +817,13 @@ impl WeaveCore {
                                     peer_name.clone(),
                                     "sending".into(),
                                 ));
+                                let _ = self.events.send(DaemonEvent::CameraStatusChanged {
+                                    from_device_id: peer_id.to_string(),
+                                    from_device_name: peer_name.clone(),
+                                    active: true,
+                                    lens: "webcam".into(),
+                                    torch: false,
+                                });
                                 let _ = self
                                     .send_to_peer(
                                         peer_id,
@@ -837,6 +844,13 @@ impl WeaveCore {
                 } else if action == "stop" {
                     self.webcam_sender.stop().await;
                     *self.camera_peer.write().await = None;
+                    let _ = self.events.send(DaemonEvent::CameraStatusChanged {
+                        from_device_id: peer_id.to_string(),
+                        from_device_name: peer_name.clone(),
+                        active: false,
+                        lens: "webcam".into(),
+                        torch: false,
+                    });
                     let _ = self
                         .send_to_peer(
                             peer_id,

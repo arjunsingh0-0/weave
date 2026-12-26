@@ -89,21 +89,28 @@ impl ContinuityCameraBridge {
 
         let mut child = Command::new("ffmpeg")
             .args([
+                "-nostdin",
                 "-hide_banner",
                 "-loglevel",
-                "warning",
+                "error",
                 "-fflags",
                 "nobuffer",
                 "-flags",
                 "low_delay",
+                "-use_wallclock_as_timestamps",
+                "1",
+                "-probesize",
+                "32768",
+                "-analyzeduration",
+                "0",
                 "-f",
                 "mjpeg",
                 "-i",
                 "pipe:0",
                 "-vf",
                 &vf,
-                "-r",
-                "30",
+                "-fps_mode",
+                "passthrough",
                 "-pix_fmt",
                 "yuyv422",
                 "-f",
@@ -312,7 +319,6 @@ impl LocalWebcamStreamer {
             .ok_or_else(|| anyhow!("no physical hardware webcam found under /dev/video*"))?;
         let cam_path = cam_dev.to_string_lossy().to_string();
 
-        // Check if webcam natively supports MJPG (zero-CPU hardware MJPEG copy @ 30fps!)
         let supports_mjpg = Command::new("v4l2-ctl")
             .args(["-d", &cam_path, "--list-formats-ext"])
             .output()
@@ -320,8 +326,10 @@ impl LocalWebcamStreamer {
             .map(|o| String::from_utf8_lossy(&o.stdout).contains("MJPG"))
             .unwrap_or(false);
 
+        // Always encode clean standard baseline yuvj420p JPEGs (raw UVC `-c:v copy` lacks DHT
+        // tables and fails to decode on many ffmpeg/v4l2 receivers, and wastes 4x bandwidth!).
         let mut cmd = Command::new("ffmpeg");
-        cmd.args(["-hide_banner", "-loglevel", "warning", "-f", "v4l2"]);
+        cmd.args(["-nostdin", "-hide_banner", "-loglevel", "warning", "-f", "v4l2"]);
         if supports_mjpg {
             cmd.args([
                 "-input_format",
@@ -332,25 +340,26 @@ impl LocalWebcamStreamer {
                 "30",
                 "-i",
                 &cam_path,
+                "-vf",
+                "fps=24,format=yuvj420p",
                 "-c:v",
-                "copy",
+                "mjpeg",
+                "-q:v",
+                "6",
                 "-f",
                 "mjpeg",
                 "pipe:1",
             ]);
         } else {
-            // Universal fallback: let webcam negotiate native format/fps, encode to MJPEG
             cmd.args([
                 "-i",
                 &cam_path,
                 "-vf",
-                "scale=1280:-2",
-                "-r",
-                "24",
+                "scale=1280:-2,fps=24,format=yuvj420p",
                 "-c:v",
                 "mjpeg",
                 "-q:v",
-                "5",
+                "6",
                 "-f",
                 "mjpeg",
                 "pipe:1",
