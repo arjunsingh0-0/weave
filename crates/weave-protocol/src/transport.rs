@@ -205,6 +205,8 @@ mod tests {
             battery_percent: Some(90),
             charging: Some(false),
             capabilities: DeviceCapabilities::default(),
+            mesh_tag: None,
+            alt_addresses: Vec::new(),
         }
     }
 

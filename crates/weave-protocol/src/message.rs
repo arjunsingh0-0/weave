@@ -51,6 +51,27 @@ impl Default for DeviceCapabilities {
     }
 }
 
+/// Derives a privacy-preserving 16-char lowercase hex Mesh Account Tag from the user's shared
+/// Weave Mesh Passphrase (`SHA-256("weave-mesh-account-v1:" + passphrase)[..8]`).
+/// Devices configured with the exact same passphrase automatically recognize and trust each other
+/// across LAN, BLE, and Tailscale — just like being signed into the same Apple Account!
+pub fn derive_mesh_tag_hex(passphrase: &str) -> Option<String> {
+    let trimmed = passphrase.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"weave-mesh-account-v1:");
+    hasher.update(trimmed.as_bytes());
+    let digest = hasher.finalize();
+    Some(
+        digest[..8]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+    )
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceInfo {
     pub device_id: String,
@@ -62,6 +83,10 @@ pub struct DeviceInfo {
     pub battery_percent: Option<u8>,
     pub charging: Option<bool>,
     pub capabilities: DeviceCapabilities,
+    #[serde(default)]
+    pub mesh_tag: Option<String>,
+    #[serde(default)]
+    pub alt_addresses: Vec<String>,
 }
 
 /// UDP LAN multicast/broadcast discovery packet.

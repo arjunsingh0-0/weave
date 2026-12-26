@@ -208,6 +208,7 @@ pub struct WeaveCore {
     camera_peer: RwLock<Option<(String, String, String)>>,      // (peer_id, peer_name, "receiving" | "sending")
     clipboard_vault: RwLock<VecDeque<ClipboardVaultEntry>>,
     low_battery_notified: RwLock<HashSet<String>>,
+    local_tailscale_addr: RwLock<Option<String>>,
     settings: RwLock<WeaveSettings>,
     trusted: RwLock<HashMap<String, TrustedPeer>>,
     peers: RwLock<HashMap<String, LivePeer>>,
@@ -243,6 +244,8 @@ impl WeaveCore {
                         battery_percent: None,
                         charging: None,
                         capabilities: Default::default(),
+                        mesh_tag: None,
+                        alt_addresses: tp.alt_addresses.clone(),
                     },
                     address: tp.last_address.clone(),
                     sas_code: None,
@@ -273,6 +276,7 @@ impl WeaveCore {
             camera_peer: RwLock::new(None),
             clipboard_vault: RwLock::new(VecDeque::with_capacity(16)),
             low_battery_notified: RwLock::new(HashSet::new()),
+            local_tailscale_addr: RwLock::new(None),
             settings: RwLock::new(settings),
             trusted: RwLock::new(trusted_map),
             peers: RwLock::new(peers),
@@ -397,9 +401,84 @@ impl WeaveCore {
         }
     }
 
+    pub async fn set_local_tailscale_addr(&self, addr: Option<String>) {
+        *self.local_tailscale_addr.write().await = addr;
+    }
+
     pub async fn local_device_info(&self) -> DeviceInfo {
         let settings = self.settings.read().await;
-        build_local_device_info(&self.identity, &settings)
+        let mut info = build_local_device_info(&self.identity, &settings);
+        if let Some(ts) = self.local_tailscale_addr.read().await.clone() {
+            if !info.alt_addresses.contains(&ts) {
+                info.alt_addresses.push(ts);
+            }
+        }
+        info
+    }
+
+    /// Cross-network automatic reconnection & discovery over Tailscale (`100.x.y.z:42421`).
+    /// Only dials disconnected peers or online Tailnet peers not yet linked on LAN!
+    pub async fn try_cross_network_sync(self: &Arc<Self>, online_tailscale_addrs: Vec<String>) {
+        let mut targets: Vec<String> = Vec::new();
+        let connected_ips: HashSet<String> = {
+            let peers = self.peers.read().await;
+            let trusted = self.trusted.read().await;
+            let mut set = HashSet::new();
+            for (pid, p) in peers.iter() {
+                if p.tx.is_some() {
+                    if let Some(ref a) = p.address {
+                        set.insert(a.clone());
+                    }
+                    for alt in &p.info.alt_addresses {
+                        set.insert(alt.clone());
+                    }
+                    if let Some(tp) = trusted.get(pid) {
+                        if let Some(ref la) = tp.last_address {
+                            set.insert(la.clone());
+                        }
+                        for alt in &tp.alt_addresses {
+                            set.insert(alt.clone());
+                        }
+                    }
+                }
+            }
+            set
+        };
+
+        // 1. Collect known alt_addresses (Tailscale IPs) of disconnected trusted peers
+        {
+            let trusted = self.trusted.read().await;
+            let peers = self.peers.read().await;
+            for (pid, tp) in trusted.iter() {
+                let is_connected = peers.get(pid).is_some_and(|p| p.tx.is_some());
+                if !is_connected {
+                    for alt in &tp.alt_addresses {
+                        if !connected_ips.contains(alt) && !targets.contains(alt) {
+                            targets.push(alt.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Also probe online Tailnet peers that aren't already connected (enables zero-config
+        // cross-network discovery + Mesh Passphrase auto-trust across 5G / remote Wi-Fi!)
+        for addr in online_tailscale_addrs {
+            if !connected_ips.contains(&addr) && !targets.contains(&addr) {
+                targets.push(addr);
+            }
+        }
+
+        for addr in targets {
+            let core = Arc::clone(self);
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    core.connect_to_address(&addr),
+                )
+                .await;
+            });
+        }
     }
 
     pub async fn get_settings(&self) -> WeaveSettings {
@@ -460,6 +539,8 @@ impl WeaveCore {
                     battery_percent: beacon.battery_percent,
                     charging: None,
                     capabilities: Default::default(),
+                    mesh_tag: None,
+                    alt_addresses: Vec::new(),
                 },
                 address: Some(addr_str.clone()),
                 sas_code: None,
@@ -571,12 +652,60 @@ impl WeaveCore {
             entry.last_seen = Utc::now();
         }
 
-        // Persist latest address for trusted peers so we can reconnect right on boot/login
-        if let Some(ref addr) = address {
+        // Weave Mesh Passphrase Auto-Trust: if BOTH devices carry the exact same non-empty
+        // Weave Mesh Passphrase tag (SHA-256), automatically trust & link seamlessly like Apple ID!
+        let local_mesh_tag = self
+            .settings
+            .read()
+            .await
+            .mesh_account_key
+            .as_deref()
+            .and_then(weave_protocol::derive_mesh_tag_hex);
+        if let (Some(my_tag), Some(peer_tag)) = (local_mesh_tag, peer.mesh_tag.as_ref()) {
+            if &my_tag == peer_tag && !self.trusted.read().await.contains_key(&peer_id) {
+                info!(
+                    "Weave Mesh Passphrase matched for {peer_name} ({peer_id}) — auto-trusting device!"
+                );
+                let mut trusted = self.trusted.write().await;
+                trusted.insert(
+                    peer_id.clone(),
+                    TrustedPeer {
+                        device_id: peer.device_id.clone(),
+                        device_name: peer.device_name.clone(),
+                        kind: peer.kind,
+                        os_name: peer.os_name.clone(),
+                        public_key_b64: peer.public_key_b64.clone(),
+                        last_address: address.clone(),
+                        alt_addresses: peer.alt_addresses.clone(),
+                    },
+                );
+                let _ = self.config.save_trusted_peers(&trusted);
+            }
+        }
+
+        // Persist latest LAN + Tailscale alt_addresses for trusted peers so cross-network failover is instant!
+        {
             let mut trusted = self.trusted.write().await;
             if let Some(tp) = trusted.get_mut(&peer_id) {
-                if tp.last_address.as_deref() != Some(addr.as_str()) {
-                    tp.last_address = Some(addr.clone());
+                let mut dirty = false;
+                if let Some(ref addr) = address {
+                    if addr.starts_with("100.") {
+                        if !tp.alt_addresses.contains(addr) {
+                            tp.alt_addresses.push(addr.clone());
+                            dirty = true;
+                        }
+                    } else if tp.last_address.as_deref() != Some(addr.as_str()) {
+                        tp.last_address = Some(addr.clone());
+                        dirty = true;
+                    }
+                }
+                for alt in &peer.alt_addresses {
+                    if !alt.is_empty() && !tp.alt_addresses.contains(alt) {
+                        tp.alt_addresses.push(alt.clone());
+                        dirty = true;
+                    }
+                }
+                if dirty {
                     let _ = self.config.save_trusted_peers(&trusted);
                 }
             }
@@ -1479,6 +1608,7 @@ impl WeaveCore {
                     os_name: info.os_name.clone(),
                     public_key_b64: info.public_key_b64.clone(),
                     last_address: addr,
+                    alt_addresses: info.alt_addresses.clone(),
                 },
             );
             self.config.save_trusted_peers(&trusted)?;

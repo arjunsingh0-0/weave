@@ -1148,6 +1148,64 @@ private fun SetupTab(
         }
         item {
             val prefs = remember { ctx.getSharedPreferences("weave_prefs", android.content.Context.MODE_PRIVATE) }
+            var passphrase by remember { mutableStateOf(prefs.getString("mesh_account_key", null).orEmpty()) }
+            var savedPass by remember { mutableStateOf(passphrase.isNotBlank()) }
+            Card(
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Weave Mesh Passphrase", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                        if (savedPass) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = Color(0xFF14B8A6).copy(alpha = 0.16f),
+                            ) {
+                                Text(
+                                    "Active",
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color(0xFF2DD4BF),
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        "Enter the exact same passphrase on CachyOS, Ubuntu & Android for automatic trust, BLE proximity, and seamless Tailscale cross-network linking.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = passphrase,
+                        onValueChange = { passphrase = it },
+                        placeholder = { Text("Enter shared secret passphrase") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Button(
+                        onClick = {
+                            WeaveService.instance?.updateMeshAccountKey(passphrase.trim())
+                            savedPass = passphrase.trim().isNotEmpty()
+                            Toast.makeText(ctx, if (savedPass) "Weave Mesh Passphrase saved" else "Passphrase cleared", Toast.LENGTH_SHORT).show()
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Save Mesh Passphrase")
+                    }
+                }
+            }
+        }
+        item {
+            val prefs = remember { ctx.getSharedPreferences("weave_prefs", android.content.Context.MODE_PRIVATE) }
             var repoSlug by remember { mutableStateOf(prefs.getString("update_repo", null) ?: "arjunsingh0-0/weave") }
             Card(
                 shape = RoundedCornerShape(18.dp),

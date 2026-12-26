@@ -7,7 +7,7 @@ pub use crypto::{
 };
 pub use message::{
     ClipboardPayload, DeviceCapabilities, DeviceInfo, DeviceKind, DiscoveryBeacon,
-    FileOffer, HandoffItem, RemoteFileEntry, WeaveMessage, detect_otp_code,
+    FileOffer, HandoffItem, RemoteFileEntry, WeaveMessage, derive_mesh_tag_hex, detect_otp_code,
 };
 pub use transport::{EncryptedChannel, HandshakeResult, perform_client_handshake, perform_server_handshake};
 

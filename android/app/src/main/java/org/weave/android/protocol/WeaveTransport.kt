@@ -1,16 +1,28 @@
 package org.weave.android.protocol
 
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.EOFException
 import java.net.Socket
+import java.security.MessageDigest
 
 const val WEAVE_PROTOCOL_VERSION = 1
 const val WEAVE_DISCOVERY_PORT = 42420
 const val WEAVE_TCP_PORT = 42421
 const val WEAVE_MULTICAST_V4 = "239.255.77.77"
 const val WEAVE_DISCOVERY_MAGIC = "WEAVE_DISCOVERY_V1"
+
+fun deriveMeshTagHex(passphrase: String?): String? {
+    val trimmed = passphrase?.trim().orEmpty()
+    if (trimmed.isEmpty()) return null
+    val md = MessageDigest.getInstance("SHA-256")
+    md.update("weave-mesh-account-v1:".toByteArray(Charsets.UTF_8))
+    md.update(trimmed.toByteArray(Charsets.UTF_8))
+    val digest = md.digest()
+    return digest.take(8).joinToString("") { "%02x".format(it) }
+}
 
 data class PeerDeviceInfo(
     val deviceId: String,
@@ -19,6 +31,8 @@ data class PeerDeviceInfo(
     val osName: String,
     val publicKeyB64: String,
     val batteryPercent: Int? = null,
+    val meshTag: String? = null,
+    val altAddresses: List<String> = emptyList(),
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("device_id", deviceId)
@@ -29,6 +43,10 @@ data class PeerDeviceInfo(
         put("protocol_version", WEAVE_PROTOCOL_VERSION)
         if (batteryPercent != null) put("battery_percent", batteryPercent) else put("battery_percent", JSONObject.NULL)
         put("charging", JSONObject.NULL)
+        if (meshTag != null) put("mesh_tag", meshTag)
+        if (altAddresses.isNotEmpty()) {
+            put("alt_addresses", JSONArray().apply { altAddresses.forEach { put(it) } })
+        }
         put(
             "capabilities",
             JSONObject().apply {
@@ -46,14 +64,26 @@ data class PeerDeviceInfo(
     }
 
     companion object {
-        fun fromJson(obj: JSONObject): PeerDeviceInfo = PeerDeviceInfo(
-            deviceId = obj.getString("device_id"),
-            deviceName = obj.getString("device_name"),
-            kind = obj.optString("kind", "laptop"),
-            osName = obj.optString("os_name", "Linux"),
-            publicKeyB64 = obj.getString("public_key_b64"),
-            batteryPercent = if (obj.isNull("battery_percent")) null else obj.optInt("battery_percent"),
-        )
+        fun fromJson(obj: JSONObject): PeerDeviceInfo {
+            val alts = mutableListOf<String>()
+            obj.optJSONArray("alt_addresses")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val s = arr.optString(i, "").trim()
+                    if (s.isNotEmpty()) alts.add(s)
+                }
+            }
+            val tag = if (obj.isNull("mesh_tag")) null else obj.optString("mesh_tag", "").takeIf { it.isNotEmpty() }
+            return PeerDeviceInfo(
+                deviceId = obj.getString("device_id"),
+                deviceName = obj.getString("device_name"),
+                kind = obj.optString("kind", "laptop"),
+                osName = obj.optString("os_name", "Linux"),
+                publicKeyB64 = obj.getString("public_key_b64"),
+                batteryPercent = if (obj.isNull("battery_percent")) null else obj.optInt("battery_percent"),
+                meshTag = tag,
+                altAddresses = alts,
+            )
+        }
     }
 }
 

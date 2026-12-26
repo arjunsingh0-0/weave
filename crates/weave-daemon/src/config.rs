@@ -3,7 +3,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use weave_protocol::{DeviceCapabilities, DeviceIdentity, DeviceInfo, DeviceKind, PROTOCOL_VERSION};
+use weave_protocol::{
+    DeviceCapabilities, DeviceIdentity, DeviceInfo, DeviceKind, PROTOCOL_VERSION,
+    derive_mesh_tag_hex,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrustedPeer {
@@ -13,6 +16,8 @@ pub struct TrustedPeer {
     pub os_name: String,
     pub public_key_b64: String,
     pub last_address: Option<String>,
+    #[serde(default)]
+    pub alt_addresses: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -199,6 +204,11 @@ pub fn build_local_device_info(identity: &DeviceIdentity, settings: &WeaveSettin
             instant_hotspot: settings.instant_hotspot,
             proximity_unlock: settings.proximity_unlock,
         },
+        mesh_tag: settings
+            .mesh_account_key
+            .as_deref()
+            .and_then(derive_mesh_tag_hex),
+        alt_addresses: Vec::new(),
     }
 }
 

@@ -4,7 +4,8 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UdpSocket;
-use tracing::{debug, warn};
+use tokio::process::Command;
+use tracing::{debug, info, warn};
 use weave_protocol::{DiscoveryBeacon, MULTICAST_ADDR_V4};
 
 use crate::state::WeaveCore;
@@ -21,7 +22,12 @@ pub async fn run_discovery(core: Arc<WeaveCore>, discovery_port: u16) -> Result<
 
     let udp = Arc::new(UdpSocket::from_std(socket.into())?);
 
-    // Periodic beacon advertiser (multicast + broadcast for maximum LAN compatibility)
+    // Spawn cross-network Tailscale automatic discovery & failover task!
+    // Enables Morgoth <-> Minas-Tirith <-> Android Phone across ANY network (5G, office, home)
+    // with zero manual IP typing!
+    spawn_tailscale_mesh_discovery(Arc::clone(&core));
+
+    // Periodic LAN beacon advertiser (multicast + broadcast)
     let tx_udp = Arc::clone(&udp);
     let tx_core = Arc::clone(&core);
     let mcast_target = SocketAddr::V4(SocketAddrV4::new(multicast_ip, discovery_port));
@@ -50,7 +56,7 @@ pub async fn run_discovery(core: Arc<WeaveCore>, discovery_port: u16) -> Result<
         }
     });
 
-    // Beacon listener loop
+    // LAN Beacon listener loop
     let mut buf = vec![0u8; 4096];
     loop {
         match udp.recv_from(&mut buf).await {
@@ -68,4 +74,78 @@ pub async fn run_discovery(core: Arc<WeaveCore>, discovery_port: u16) -> Result<
             }
         }
     }
+}
+
+/// Automatically discovers online Tailscale peers (`tailscale status --json`) every 18 seconds
+/// and transparently connects Weave across different Wi-Fi / 5G / remote networks!
+fn spawn_tailscale_mesh_discovery(core: Arc<WeaveCore>) {
+    tokio::spawn(async move {
+        // Initial brief delay so LAN connects first when on the same Wi-Fi (<1ms LAN preferred)
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let mut logged_ts = false;
+        let mut interval = tokio::time::interval(Duration::from_secs(18));
+
+        loop {
+            interval.tick().await;
+            let Ok(out) = Command::new("tailscale")
+                .args(["status", "--json"])
+                .output()
+                .await
+            else {
+                // Tailscale not installed; quietly check again much later
+                tokio::time::sleep(Duration::from_secs(120)).await;
+                continue;
+            };
+            if !out.status.success() {
+                continue;
+            }
+            let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+                continue;
+            };
+
+            // 1. Cache our own Tailscale IPv4 (`100.x.y.z:42421`) so we share it with Android/Linux peers!
+            let self_ip = json
+                .pointer("/Self/TailscaleIPs")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str())
+                        .find(|ip| ip.contains('.'))
+                })
+                .map(|ip| format!("{ip}:{}", core.tcp_port));
+
+            if let Some(ref addr) = self_ip {
+                if !logged_ts {
+                    info!("Tailscale cross-network mesh active on {addr}");
+                    logged_ts = true;
+                }
+                core.set_local_tailscale_addr(Some(addr.clone())).await;
+            }
+
+            // 2. Collect online Tailnet peers' IPv4 addresses
+            let mut online_addrs: Vec<String> = Vec::new();
+            if let Some(peers_obj) = json.get("Peer").and_then(|p| p.as_object()) {
+                for (_key, peer) in peers_obj {
+                    let online = peer.get("Online").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if !online {
+                        continue;
+                    }
+                    if let Some(ip) = peer
+                        .get("TailscaleIPs")
+                        .and_then(|v| v.as_array())
+                        .and_then(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str())
+                                .find(|s| s.contains('.'))
+                        })
+                    {
+                        online_addrs.push(format!("{ip}:{}", core.tcp_port));
+                    }
+                }
+            }
+
+            // 3. Reconnect any disconnected trusted peers via Tailscale / probe online Tailnet peers
+            core.try_cross_network_sync(online_addrs).await;
+        }
+    });
 }

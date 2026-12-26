@@ -159,7 +159,90 @@ class WeaveService : Service() {
         startForeground(101, buildForegroundNotification())
         startTcpServer()
         startDiscoveryLoop()
+        startCrossNetworkReconnectLoop()
         startAutoUpdateCheckLoop()
+    }
+
+    /**
+     * Cross-network automatic failover loop (runs every 15s ONLY for disconnected trusted peers).
+     * Automatically dials saved Tailscale (`100.x.y.z:42421`) & LAN addresses so switching from
+     * home Wi-Fi to 5G + Tailscale reconnects seamlessly to Morgoth & Minas-Tirith!
+     */
+    private fun startCrossNetworkReconnectLoop() {
+        scope.launch {
+            delay(5_000)
+            while (true) {
+                runCatching {
+                    val savedAddrs = loadSavedPeerAddresses()
+                    for ((peerId, addrList) in savedAddrs) {
+                        if (!trustedKeys.containsKey(peerId)) continue
+                        val alreadyUp = peers[peerId]?.channel != null
+                        if (alreadyUp) continue
+                        if (!connectingPeers.add(peerId)) continue
+                        scope.launch {
+                            try {
+                                for (addr in addrList) {
+                                    if (peers[peerId]?.channel != null) break
+                                    if (connectBlocking(addr) != null) break
+                                }
+                            } finally {
+                                connectingPeers.remove(peerId)
+                            }
+                        }
+                    }
+                }
+                delay(15_000)
+            }
+        }
+    }
+
+    private fun detectLocalTailscaleIp(): String? {
+        return runCatching {
+            val ifaces = java.net.NetworkInterface.getNetworkInterfaces() ?: return null
+            while (ifaces.hasMoreElements()) {
+                val iface = ifaces.nextElement()
+                if (!iface.isUp || iface.isLoopback) continue
+                val addrs = iface.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val a = addrs.nextElement()
+                    if (a is java.net.Inet4Address) {
+                        val b = a.address
+                        val first = b[0].toInt() and 0xFF
+                        val second = b[1].toInt() and 0xFF
+                        // Tailscale CGNAT range: 100.64.0.0/10
+                        if (first == 100 && second in 64..127) {
+                            return "${a.hostAddress}:$WEAVE_TCP_PORT"
+                        }
+                    }
+                }
+            }
+            null
+        }.getOrNull()
+    }
+
+    private fun loadSavedPeerAddresses(): Map<String, List<String>> {
+        val prefs = getSharedPreferences("weave_peer_addrs", Context.MODE_PRIVATE)
+        val out = mutableMapOf<String, List<String>>()
+        for ((k, v) in prefs.all) {
+            val list = (v as? String)?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+            if (list.isNotEmpty()) out[k] = list
+        }
+        return out
+    }
+
+    private fun savePeerAddresses(peerId: String, primary: String?, alts: List<String>) {
+        val prefs = getSharedPreferences("weave_peer_addrs", Context.MODE_PRIVATE)
+        val existing = prefs.getString(peerId, "")?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+        val merged = LinkedHashSet<String>()
+        if (!primary.isNullOrBlank()) {
+            val norm = if (primary.contains(':')) primary else "$primary:$WEAVE_TCP_PORT"
+            merged.add(norm)
+        }
+        for (a in alts) {
+            if (a.isNotBlank()) merged.add(if (a.contains(':')) a else "$a:$WEAVE_TCP_PORT")
+        }
+        for (e in existing) merged.add(e)
+        prefs.edit().putString(peerId, merged.joinToString(",")).apply()
     }
 
     private fun startAutoUpdateCheckLoop() {
@@ -242,6 +325,8 @@ class WeaveService : Service() {
     private fun localInfo(): PeerDeviceInfo {
         val bm = getSystemService(BatteryManager::class.java)
         val bat = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)?.takeIf { it in 0..100 }
+        val pass = getSharedPreferences("weave_prefs", Context.MODE_PRIVATE).getString("mesh_account_key", null)
+        val tsAddr = detectLocalTailscaleIp()
         return PeerDeviceInfo(
             deviceId = identity.deviceId,
             deviceName = identity.deviceName,
@@ -249,6 +334,8 @@ class WeaveService : Service() {
             osName = "Android ${Build.VERSION.RELEASE}",
             publicKeyB64 = identity.verifyingKeyB64,
             batteryPercent = bat,
+            meshTag = org.weave.android.protocol.deriveMeshTagHex(pass),
+            altAddresses = if (tsAddr != null) listOf(tsAddr) else emptyList(),
         )
     }
 
@@ -383,6 +470,20 @@ class WeaveService : Service() {
         if (pinned != null && pinned != peer.publicKeyB64) {
             channel.close()
             return
+        }
+        // Weave Mesh Passphrase Auto-Trust: if both devices share the same Mesh Passphrase tag,
+        // automatically trust and save into the encrypted mesh (Apple Account Continuity style)!
+        val myPass = getSharedPreferences("weave_prefs", Context.MODE_PRIVATE).getString("mesh_account_key", null)
+        val myTag = org.weave.android.protocol.deriveMeshTagHex(myPass)
+        if (myTag != null && myTag == peer.meshTag && !trustedKeys.containsKey(peer.deviceId)) {
+            trustedKeys[peer.deviceId] = peer.publicKeyB64
+            saveTrusted()
+            _statusFlow.value = "Auto-trusted ${peer.deviceName} via Mesh Passphrase"
+        }
+
+        // Persist BOTH LAN and Tailscale alt_addresses for instant cross-network failover!
+        if (trustedKeys.containsKey(peer.deviceId)) {
+            savePeerAddresses(peer.deviceId, address, peer.altAddresses)
         }
         val mySessionId = sessionSeq.getAndIncrement()
         val session = peers.computeIfAbsent(peer.deviceId) {
