@@ -1,9 +1,12 @@
 #!/usr/bin/env -S gjs -m
 import System from 'system';
 import Adw from 'gi://Adw?version=1';
+import Gdk from 'gi://Gdk?version=4.0';
+import GdkPixbuf from 'gi://GdkPixbuf';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Gtk from 'gi://Gtk?version=4.0';
+import Pango from 'gi://Pango';
 
 const BUS_NAME = 'org.weave.Daemon1';
 const OBJECT_PATH = '/org/weave/Daemon1';
@@ -11,6 +14,7 @@ const OBJECT_PATH = '/org/weave/Daemon1';
 const IFACE_XML = `
 <node>
   <interface name="org.weave.Daemon1">
+    <method name="GetStatusSnapshot"><arg type="s" direction="out"/></method>
     <method name="GetLocalDevice"><arg type="s" direction="out"/></method>
     <method name="ListDevices"><arg type="s" direction="out"/></method>
     <method name="GetSettings"><arg type="s" direction="out"/></method>
@@ -61,6 +65,588 @@ const IFACE_XML = `
 
 const WeaveProxy = Gio.DBusProxy.makeProxyWrapper(IFACE_XML);
 
+// ---------------------------------------------------------------------------
+// Custom Vector SVG Icon Library (Zero missing icons across KDE & GNOME!)
+// ---------------------------------------------------------------------------
+const SVG_PATHS = {
+    weave: `<circle cx="8.5" cy="12" r="5"/><circle cx="15.5" cy="12" r="5"/>`,
+    laptop: `<rect x="3" y="4" width="18" height="12" rx="2"/><line x1="2" y1="20" x2="22" y2="20"/>`,
+    desktop: `<rect x="2" y="3" width="20" height="14" rx="2.5"/><path d="M8 21h8M12 17v4"/>`,
+    phone: `<rect x="6" y="2" width="12" height="20" rx="2.5"/><line x1="12" y1="18" x2="12.01" y2="18"/>`,
+    mouse: `<rect x="6" y="2" width="12" height="20" rx="6"/><line x1="12" y1="6" x2="12" y2="10"/>`,
+    audio: `<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>`,
+    camera: `<path d="M23 7l-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2.5"/>`,
+    folder: `<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>`,
+    bell: `<path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>`,
+    sliders: `<line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>`,
+    cloud: `<path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/>`,
+    refresh: `<polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>`,
+    shield: `<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>`,
+    more: `<circle cx="12" cy="12" r="1.4"/><circle cx="19" cy="12" r="1.4"/><circle cx="5" cy="12" r="1.4"/>`,
+    clipboard: `<rect x="9" y="2" width="6" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/>`,
+    link: `<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>`,
+    stop: `<rect x="5" y="5" width="14" height="14" rx="2.5"/>`,
+    check: `<polyline points="20 6 9 17 4 12"/>`,
+    plus: `<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>`,
+    wifi: `<path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/>`,
+    download: `<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>`,
+    arrowUp: `<line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/>`,
+    arrowDown: `<line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/>`,
+    arrowLeft: `<line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/>`,
+    arrowRight: `<line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/>`,
+};
+
+const _iconCache = new Map();
+const _encoder = new TextEncoder();
+
+function svgIcon(name, size = 18, color = '#f3f5f8', strokeWidth = 1.9) {
+    const key = `${name}:${size}:${color}:${strokeWidth}`;
+    let tex = _iconCache.get(key);
+    if (!tex) {
+        const body = SVG_PATHS[name] || SVG_PATHS.weave;
+        const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${size * 2}" height="${size * 2}" viewBox="0 0 24 24" fill="none" stroke="${color}" stroke-width="${strokeWidth}" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`;
+        try {
+            const bytes = new GLib.Bytes(_encoder.encode(svg));
+            const stream = Gio.MemoryInputStream.new_from_bytes(bytes);
+            const pb = GdkPixbuf.Pixbuf.new_from_stream_at_scale(stream, size * 2, size * 2, true, null);
+            tex = Gdk.Texture.new_for_pixbuf(pb);
+            _iconCache.set(key, tex);
+        } catch (_e) {
+            return new Gtk.Image({icon_name: 'computer-symbolic', pixel_size: size});
+        }
+    }
+    const img = Gtk.Image.new_from_paintable(tex);
+    img.set_pixel_size(size);
+    return img;
+}
+
+// ---------------------------------------------------------------------------
+// Modern Glassmorphic Dark Design System (Matching Mockup Aesthetic)
+// ---------------------------------------------------------------------------
+const APP_CSS = `
+window.weave-window {
+    background-color: #0b0e16;
+    color: #f3f5f8;
+}
+
+/* Sidebar Surface */
+.weave-sidebar {
+    background-color: #101420;
+    border-right: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.weave-sidebar headerbar {
+    background-color: transparent;
+    box-shadow: none;
+    border-bottom: none;
+}
+
+.weave-brand-badge {
+    background-image: linear-gradient(145deg, #3b82f6, #6366f1);
+    border-radius: 12px;
+    min-width: 38px;
+    min-height: 38px;
+    box-shadow: 0 6px 18px rgba(59, 130, 246, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+}
+
+.weave-brand-title {
+    font-size: 16px;
+    font-weight: 700;
+    color: #f8fafc;
+}
+
+.weave-brand-sub {
+    font-size: 11.5px;
+    color: #4ade80;
+    font-weight: 500;
+}
+
+.weave-brand-sub-idle {
+    font-size: 11.5px;
+    color: #94a3b8;
+    font-weight: 500;
+}
+
+.weave-nav-list {
+    background-color: transparent;
+    padding: 4px 10px;
+}
+
+.weave-nav-list row {
+    border-radius: 12px;
+    padding: 9px 12px;
+    margin-top: 2px;
+    margin-bottom: 2px;
+    color: #9aa3b5;
+    background-color: transparent;
+    transition: background-color 140ms ease, color 140ms ease;
+}
+
+.weave-nav-list row:hover {
+    background-color: rgba(255, 255, 255, 0.06);
+    color: #f3f5f8;
+}
+
+.weave-nav-list row:selected {
+    background-color: rgba(59, 130, 246, 0.20);
+    color: #ffffff;
+    box-shadow: inset 0 0 0 1px rgba(59, 130, 246, 0.42);
+}
+
+.weave-nav-label {
+    font-size: 13.5px;
+    font-weight: 600;
+}
+
+.weave-nav-badge {
+    font-size: 11px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background-color: rgba(255, 255, 255, 0.08);
+    color: #cbd5e1;
+}
+
+.weave-nav-badge-live {
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background-color: rgba(34, 197, 94, 0.18);
+    color: #4ade80;
+    border: 1px solid rgba(34, 197, 94, 0.35);
+}
+
+.weave-sidebar-footer {
+    padding: 12px 14px;
+    border-top: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+/* Main Content Area */
+.weave-content-pane {
+    background-color: #0b0e16;
+}
+
+.weave-content-header {
+    background-color: rgba(15, 19, 30, 0.92);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    box-shadow: none;
+    padding-top: 4px;
+    padding-bottom: 4px;
+}
+
+.weave-page-title {
+    font-size: 17px;
+    font-weight: 700;
+    color: #f8fafc;
+}
+
+.weave-section-kicker {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.9px;
+    color: #7c89a3;
+}
+
+.weave-muted {
+    font-size: 12.5px;
+    color: #94a3b8;
+}
+
+.weave-subtle {
+    font-size: 11.5px;
+    color: #64748b;
+}
+
+/* Glass Cards */
+.weave-card {
+    background-color: #141926;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 18px;
+    padding: 18px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 10px 26px rgba(0, 0, 0, 0.28);
+}
+
+.weave-card-self {
+    background-image: linear-gradient(155deg, rgba(59, 130, 246, 0.14) 0%, #141926 55%);
+    border: 1.5px solid rgba(59, 130, 246, 0.58);
+    border-radius: 18px;
+    padding: 18px;
+    box-shadow: inset 0 1px 0 rgba(147, 197, 253, 0.22), 0 12px 28px rgba(37, 99, 235, 0.14);
+}
+
+.weave-card-connected {
+    background-image: linear-gradient(160deg, rgba(34, 197, 94, 0.07) 0%, #141926 50%);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    border-radius: 18px;
+    padding: 18px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 10px 26px rgba(0, 0, 0, 0.28);
+}
+
+.weave-card-title {
+    font-size: 15.5px;
+    font-weight: 700;
+    color: #f8fafc;
+}
+
+.weave-card-sub {
+    font-size: 12.5px;
+    color: #94a3b8;
+}
+
+/* Icon Tiles */
+.weave-icon-tile {
+    background-color: rgba(255, 255, 255, 0.07);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 13px;
+    min-width: 40px;
+    min-height: 40px;
+}
+
+.weave-icon-tile-blue {
+    background-color: rgba(59, 130, 246, 0.18);
+    border: 1px solid rgba(59, 130, 246, 0.35);
+    border-radius: 13px;
+    min-width: 40px;
+    min-height: 40px;
+}
+
+.weave-icon-tile-green {
+    background-color: rgba(34, 197, 94, 0.15);
+    border: 1px solid rgba(34, 197, 94, 0.30);
+    border-radius: 13px;
+    min-width: 40px;
+    min-height: 40px;
+}
+
+.weave-icon-tile-amber {
+    background-color: rgba(245, 158, 11, 0.16);
+    border: 1px solid rgba(245, 158, 11, 0.32);
+    border-radius: 13px;
+    min-width: 40px;
+    min-height: 40px;
+}
+
+/* Status Pills */
+.weave-pill-blue {
+    background-color: rgba(59, 130, 246, 0.18);
+    color: #60a5fa;
+    border: 1px solid rgba(59, 130, 246, 0.32);
+    border-radius: 999px;
+    padding: 3px 10px;
+    font-size: 11.5px;
+    font-weight: 600;
+}
+
+.weave-pill-green {
+    background-color: rgba(34, 197, 94, 0.15);
+    color: #4ade80;
+    border: 1px solid rgba(34, 197, 94, 0.32);
+    border-radius: 999px;
+    padding: 3px 10px;
+    font-size: 11.5px;
+    font-weight: 600;
+}
+
+.weave-pill-amber {
+    background-color: rgba(245, 158, 11, 0.16);
+    color: #fbbf24;
+    border: 1px solid rgba(245, 158, 11, 0.34);
+    border-radius: 999px;
+    padding: 3px 10px;
+    font-size: 11.5px;
+    font-weight: 600;
+}
+
+.weave-pill-muted {
+    background-color: rgba(255, 255, 255, 0.06);
+    color: #94a3b8;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 999px;
+    padding: 3px 10px;
+    font-size: 11.5px;
+    font-weight: 600;
+}
+
+/* Live Session Banners */
+.weave-live-banner-green {
+    background-image: linear-gradient(90deg, rgba(22, 163, 74, 0.22), rgba(20, 25, 38, 0.96));
+    border: 1px solid rgba(34, 197, 94, 0.42);
+    border-radius: 16px;
+    padding: 14px 16px;
+}
+
+.weave-live-banner-blue {
+    background-image: linear-gradient(90deg, rgba(37, 99, 235, 0.24), rgba(20, 25, 38, 0.96));
+    border: 1px solid rgba(59, 130, 246, 0.45);
+    border-radius: 16px;
+    padding: 14px 16px;
+}
+
+.weave-live-banner-amber {
+    background-image: linear-gradient(90deg, rgba(217, 119, 6, 0.24), rgba(20, 25, 38, 0.96));
+    border: 1px solid rgba(245, 158, 11, 0.45);
+    border-radius: 16px;
+    padding: 14px 16px;
+}
+
+/* Buttons */
+button.weave-action-btn {
+    background-color: rgba(255, 255, 255, 0.07);
+    color: #e2e8f0;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 11px;
+    padding: 7px 12px;
+    font-size: 12.5px;
+    font-weight: 600;
+    box-shadow: none;
+    transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+button.weave-action-btn:hover {
+    background-color: rgba(255, 255, 255, 0.13);
+    border-color: rgba(255, 255, 255, 0.20);
+    color: #ffffff;
+}
+
+button.weave-primary-btn {
+    background-color: #3b82f6;
+    color: #ffffff;
+    border: 1px solid rgba(147, 197, 253, 0.35);
+    border-radius: 11px;
+    padding: 8px 16px;
+    font-size: 13px;
+    font-weight: 600;
+    box-shadow: 0 4px 14px rgba(59, 130, 246, 0.30);
+}
+
+button.weave-primary-btn:hover {
+    background-color: #2563eb;
+}
+
+button.weave-stop-btn {
+    background-color: rgba(239, 68, 68, 0.16);
+    color: #fca5a5;
+    border: 1px solid rgba(239, 68, 68, 0.38);
+    border-radius: 11px;
+    padding: 7px 14px;
+    font-size: 12.5px;
+    font-weight: 600;
+    box-shadow: none;
+}
+
+button.weave-stop-btn:hover {
+    background-color: rgba(239, 68, 68, 0.28);
+    color: #ffffff;
+}
+
+button.weave-ghost-icon {
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 10px;
+    padding: 6px;
+    min-width: 30px;
+    min-height: 30px;
+    box-shadow: none;
+}
+
+button.weave-ghost-icon:hover {
+    background-color: rgba(255, 255, 255, 0.08);
+    border-color: rgba(255, 255, 255, 0.10);
+}
+
+/* Segmented Mode Selector */
+.weave-segment-wrap {
+    background-color: #0d111c;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 14px;
+    padding: 5px;
+}
+
+button.weave-segment-btn {
+    background-color: transparent;
+    color: #94a3b8;
+    border: 1px solid transparent;
+    border-radius: 10px;
+    padding: 10px 14px;
+    box-shadow: none;
+}
+
+button.weave-segment-btn:hover {
+    background-color: rgba(255, 255, 255, 0.05);
+    color: #f3f5f8;
+}
+
+button.weave-segment-btn.active-seg {
+    background-color: rgba(59, 130, 246, 0.22);
+    color: #ffffff;
+    border: 1px solid rgba(59, 130, 246, 0.50);
+    box-shadow: 0 4px 14px rgba(37, 99, 235, 0.18);
+}
+
+/* Deskflow Monitor Arrangement Stage */
+.weave-desk-stage {
+    background-image: linear-gradient(160deg, #0d1220 0%, #111827 55%, #0c101b 100%);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 20px;
+    padding: 24px;
+}
+
+button.weave-monitor-slot {
+    background-color: rgba(255, 255, 255, 0.035);
+    border: 1.5px dashed rgba(148, 163, 184, 0.28);
+    border-radius: 14px;
+    padding: 12px 14px;
+    color: #94a3b8;
+    min-width: 175px;
+    min-height: 78px;
+    box-shadow: none;
+}
+
+button.weave-monitor-slot:hover {
+    background-color: rgba(59, 130, 246, 0.10);
+    border-color: rgba(96, 165, 250, 0.55);
+    color: #e2e8f0;
+}
+
+button.weave-monitor-slot.selected-monitor {
+    background-image: linear-gradient(155deg, rgba(59, 130, 246, 0.30), rgba(37, 99, 235, 0.16));
+    border: 2px solid #3b82f6;
+    color: #ffffff;
+    box-shadow: 0 8px 24px rgba(59, 130, 246, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+
+.weave-monitor-center {
+    background-image: linear-gradient(155deg, #1e2639, #151b2b);
+    border: 1.5px solid rgba(255, 255, 255, 0.20);
+    border-radius: 14px;
+    padding: 12px 14px;
+    min-width: 175px;
+    min-height: 78px;
+    box-shadow: 0 10px 24px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+.weave-keycap {
+    background-color: #0d111c;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-bottom-width: 2px;
+    border-radius: 8px;
+    padding: 4px 10px;
+    font-family: monospace;
+    font-size: 12px;
+    font-weight: 700;
+    color: #e2e8f0;
+}
+
+/* Camera Studio Dark Card */
+.weave-cam-studio {
+    background-image: linear-gradient(150deg, rgba(59, 130, 246, 0.18) 0%, #111625 52%, #0d111d 100%);
+    border: 1px solid rgba(99, 102, 241, 0.32);
+    border-radius: 18px;
+    padding: 20px;
+}
+
+/* SAS Verification Box */
+.weave-sas-box {
+    background-color: #0c101b;
+    border: 1px solid rgba(245, 158, 11, 0.40);
+    border-radius: 12px;
+    padding: 10px 14px;
+    font-family: monospace;
+    font-size: 18px;
+    font-weight: 700;
+    letter-spacing: 3px;
+    color: #fbbf24;
+}
+
+/* AdwPreferencesGroup Polish inside Continuity / Network tabs */
+preferencesgroup list.boxed-list {
+    background-color: #141926;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 16px;
+}
+
+preferencesgroup list.boxed-list > row {
+    background-color: transparent;
+}
+
+preferencesgroup list.boxed-list > row:not(:last-child) {
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+flowboxchild {
+    padding: 0;
+    background-color: transparent;
+}
+`;
+
+// ---------------------------------------------------------------------------
+// Helper Builders
+// ---------------------------------------------------------------------------
+function makeIconTile(iconName, color, tileClass = 'weave-icon-tile', size = 20) {
+    const box = new Gtk.Box({
+        halign: Gtk.Align.CENTER,
+        valign: Gtk.Align.CENTER,
+        css_classes: [tileClass],
+    });
+    const img = svgIcon(iconName, size, color);
+    img.set_halign(Gtk.Align.CENTER);
+    img.set_valign(Gtk.Align.CENTER);
+    img.set_hexpand(true);
+    img.set_vexpand(true);
+    box.append(img);
+    return box;
+}
+
+function makePill(text, cssClass = 'weave-pill-muted') {
+    return new Gtk.Label({
+        label: text,
+        css_classes: [cssClass],
+        valign: Gtk.Align.CENTER,
+        ellipsize: Pango.EllipsizeMode.END,
+    });
+}
+
+function makeActionButton(iconName, labelText, onClick, styleClass = 'weave-action-btn', iconColor = '#cbd5e1') {
+    const btn = new Gtk.Button({css_classes: [styleClass], valign: Gtk.Align.CENTER});
+    const inner = new Gtk.Box({spacing: 7, halign: Gtk.Align.CENTER, valign: Gtk.Align.CENTER});
+    if (iconName)
+        inner.append(svgIcon(iconName, 14, iconColor, 2.0));
+    inner.append(new Gtk.Label({label: labelText}));
+    btn.set_child(inner);
+    btn.connect('clicked', onClick);
+    return btn;
+}
+
+function makeSectionKicker(text) {
+    return new Gtk.Label({
+        label: text.toUpperCase(),
+        xalign: 0,
+        css_classes: ['weave-section-kicker'],
+    });
+}
+
+function clearBox(box) {
+    let child = box.get_first_child();
+    while (child) {
+        const next = child.get_next_sibling();
+        box.remove(child);
+        child = next;
+    }
+}
+
+function clearFlowBox(flow) {
+    let child = flow.get_first_child();
+    while (child) {
+        const next = child.get_next_sibling();
+        flow.remove(child);
+        child = next;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Main Application
+// ---------------------------------------------------------------------------
 class WeaveSettingsApp {
     constructor() {
         this._app = new Adw.Application({
@@ -68,12 +654,37 @@ class WeaveSettingsApp {
             flags: Gio.ApplicationFlags.DEFAULT_FLAGS,
         });
         this._app.connect('activate', () => this._onActivate());
-        this._settings = null;
+
         this._proxy = null;
+        this._settings = null;
+        this._localDevice = null;
+        this._devices = [];
+        this._audioStatus = {active: false, volume_percent: 100, mode: 'exclusive'};
+        this._cameraStatus = {active: false};
+        this._deskflowStatus = {active: false, role: 'off'};
+
+        this._switches = {};
+        this._edgeButtons = {};
+        this._audioSegButtons = {};
+        this._loadingSettings = false;
+        this._updatingAudioSlider = false;
+        this._updatingEdgeUi = false;
+        this._debounceTimer = 0;
     }
 
     run(argv) {
         return this._app.run(argv);
+    }
+
+    _installCss() {
+        Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK);
+        const provider = new Gtk.CssProvider();
+        provider.load_from_string(APP_CSS);
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(),
+            provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        );
     }
 
     _onActivate() {
@@ -82,56 +693,519 @@ class WeaveSettingsApp {
             return;
         }
 
-        this._switches = {};
+        this._installCss();
         this._toastOverlay = new Adw.ToastOverlay();
-        const toolbarView = new Adw.ToolbarView();
 
-        const header = new Adw.HeaderBar({
-            title_widget: new Adw.WindowTitle({
-                title: 'Weave',
-                subtitle: 'Linux (KDE & GNOME) & Phone Continuity',
-            }),
+        // Split view: Left Sidebar + Main Content Stack
+        this._splitView = new Adw.NavigationSplitView({
+            min_sidebar_width: 235,
+            max_sidebar_width: 265,
+            sidebar_width_fraction: 0.25,
         });
+
+        const sidebarPage = new Adw.NavigationPage({
+            title: 'Weave',
+            child: this._buildSidebar(),
+        });
+
+        const contentPage = new Adw.NavigationPage({
+            title: 'Mesh & Devices',
+            child: this._buildContentPane(),
+        });
+        this._contentPage = contentPage;
+
+        this._splitView.set_sidebar(sidebarPage);
+        this._splitView.set_content(contentPage);
+
+        this._toastOverlay.set_child(this._splitView);
+
+        this._window = new Adw.ApplicationWindow({
+            application: this._app,
+            title: 'Weave',
+            default_width: 1040,
+            default_height: 760,
+            content: this._toastOverlay,
+            css_classes: ['weave-window'],
+        });
+
+        // Select initial nav item
+        this._navList.select_row(this._navRows[0]);
+        this._initDbus();
+        this._window.present();
+    }
+
+    // -----------------------------------------------------------------------
+    // Sidebar
+    // -----------------------------------------------------------------------
+    _buildSidebar() {
+        const root = new Gtk.Box({
+            orientation: Gtk.Orientation.VERTICAL,
+            css_classes: ['weave-sidebar'],
+        });
+
+        const header = new Adw.HeaderBar({show_end_title_buttons: false, show_title: false});
+        root.append(header);
+
+        // Brand Identity Block
+        const brandRow = new Gtk.Box({
+            spacing: 12,
+            margin_start: 16,
+            margin_end: 16,
+            margin_top: 4,
+            margin_bottom: 16,
+            valign: Gtk.Align.CENTER,
+        });
+        const badge = new Gtk.Box({
+            css_classes: ['weave-brand-badge'],
+            halign: Gtk.Align.CENTER,
+            valign: Gtk.Align.CENTER,
+        });
+        const logoImg = svgIcon('weave', 20, '#ffffff', 2.2);
+        logoImg.set_hexpand(true);
+        logoImg.set_vexpand(true);
+        badge.append(logoImg);
+
+        const brandText = new Gtk.Box({
+            orientation: Gtk.Orientation.VERTICAL,
+            spacing: 1,
+            valign: Gtk.Align.CENTER,
+        });
+        brandText.append(new Gtk.Label({
+            label: 'Weave',
+            xalign: 0,
+            css_classes: ['weave-brand-title'],
+        }));
+        this._sidebarMeshSub = new Gtk.Label({
+            label: 'Connecting to mesh…',
+            xalign: 0,
+            css_classes: ['weave-brand-sub-idle'],
+            ellipsize: Pango.EllipsizeMode.END,
+        });
+        brandText.append(this._sidebarMeshSub);
+        brandRow.append(badge);
+        brandRow.append(brandText);
+        root.append(brandRow);
+
+        // Navigation Items
+        this._navList = new Gtk.ListBox({
+            selection_mode: Gtk.SelectionMode.SINGLE,
+            css_classes: ['weave-nav-list'],
+            vexpand: true,
+        });
+
+        const navDefs = [
+            {id: 'mesh', title: 'Mesh & Devices', icon: 'weave'},
+            {id: 'deskflow', title: 'Mouse & Keyboard', icon: 'mouse'},
+            {id: 'media', title: 'Audio & Camera', icon: 'audio'},
+            {id: 'continuity', title: 'Continuity', icon: 'sliders'},
+            {id: 'network', title: 'Network & Updates', icon: 'cloud'},
+        ];
+
+        this._navRows = [];
+        this._navBadges = {};
+
+        for (const item of navDefs) {
+            const row = new Gtk.ListBoxRow();
+            row._pageId = item.id;
+            row._pageTitle = item.title;
+
+            const hbox = new Gtk.Box({spacing: 11, valign: Gtk.Align.CENTER});
+            hbox.append(svgIcon(item.icon, 16, '#94a3b8', 2.0));
+            const lbl = new Gtk.Label({
+                label: item.title,
+                xalign: 0,
+                hexpand: true,
+                css_classes: ['weave-nav-label'],
+            });
+            hbox.append(lbl);
+
+            const pill = new Gtk.Label({
+                label: '',
+                visible: false,
+                css_classes: ['weave-nav-badge'],
+            });
+            hbox.append(pill);
+            this._navBadges[item.id] = pill;
+
+            row.set_child(hbox);
+            this._navList.append(row);
+            this._navRows.push(row);
+        }
+
+        this._navList.connect('row-selected', (_list, row) => {
+            if (!row || !this._stack)
+                return;
+            this._stack.set_visible_child_name(row._pageId);
+            this._pageTitleLabel.set_label(row._pageTitle);
+            this._contentPage.set_title(row._pageTitle);
+        });
+
+        root.append(this._navList);
+
+        // Sidebar Footer
+        const footer = new Gtk.Box({
+            spacing: 8,
+            valign: Gtk.Align.CENTER,
+            css_classes: ['weave-sidebar-footer'],
+        });
+        footer.append(svgIcon('shield', 14, '#4ade80', 2.0));
+        footer.append(new Gtk.Label({
+            label: 'E2EE Mesh • ChaCha20',
+            xalign: 0,
+            hexpand: true,
+            css_classes: ['weave-subtle'],
+        }));
+        root.append(footer);
+
+        return root;
+    }
+
+    // -----------------------------------------------------------------------
+    // Main Content Shell + Stack
+    // -----------------------------------------------------------------------
+    _buildContentPane() {
+        const toolbarView = new Adw.ToolbarView({css_classes: ['weave-content-pane']});
+
+        const header = new Adw.HeaderBar({css_classes: ['weave-content-header']});
+        this._pageTitleLabel = new Gtk.Label({
+            label: 'Mesh & Devices',
+            css_classes: ['weave-page-title'],
+        });
+        header.set_title_widget(this._pageTitleLabel);
+
+        this._headerLivePill = makePill('Offline', 'weave-pill-muted');
+        header.pack_end(this._headerLivePill);
+
         const refreshBtn = new Gtk.Button({
-            icon_name: 'view-refresh-symbolic',
-            tooltip_text: 'Refresh Devices',
+            tooltip_text: 'Refresh Mesh Status',
+            css_classes: ['weave-ghost-icon'],
+            child: svgIcon('refresh', 16, '#cbd5e1', 2.0),
         });
-        refreshBtn.connect('clicked', () => this._refreshAll());
+        refreshBtn.connect('clicked', () => {
+            this._refreshAll();
+            this._toast('Refreshed mesh status');
+        });
         header.pack_end(refreshBtn);
+
         toolbarView.add_top_bar(header);
 
-        const page = new Adw.PreferencesPage();
+        this._stack = new Gtk.Stack({
+            transition_type: Gtk.StackTransitionType.CROSSFADE,
+            transition_duration: 150,
+            vexpand: true,
+            hexpand: true,
+        });
 
-        // 1. This Device
-        this._localGroup = new Adw.PreferencesGroup({
-            title: 'This Device',
-            description: 'Zero-config encrypted mesh identity (Ed25519 + X25519 + ChaCha20-Poly1305)',
-        });
-        this._localRow = new Adw.ActionRow({
-            title: 'Connecting to weaved…',
-            subtitle: 'Start with: systemctl --user start weaved',
-            use_markup: false,
-        });
-        this._localIcon = new Gtk.Image({icon_name: 'laptop-symbolic'});
-        this._localRow.add_prefix(this._localIcon);
-        this._localGroup.add(this._localRow);
-        page.add(this._localGroup);
+        this._stack.add_named(this._buildMeshPage(), 'mesh');
+        this._stack.add_named(this._buildDeskflowPage(), 'deskflow');
+        this._stack.add_named(this._buildMediaPage(), 'media');
+        this._stack.add_named(this._buildContinuityPage(), 'continuity');
+        this._stack.add_named(this._buildNetworkPage(), 'network');
 
-        // 2. Trusted & Nearby Mesh
-        this._devicesGroup = new Adw.PreferencesGroup({
-            title: 'Trusted &amp; Nearby Mesh',
-            description: 'Connected phones appear natively inside Dolphin &amp; GNOME Files under "Weave Devices"',
+        toolbarView.set_content(this._stack);
+        return toolbarView;
+    }
+
+    _wrapScrolledPage(innerBox) {
+        const clamp = new Adw.Clamp({
+            maximum_size: 860,
+            tightening_threshold: 620,
+            margin_top: 22,
+            margin_bottom: 28,
+            margin_start: 22,
+            margin_end: 22,
+            child: innerBox,
         });
-        this._audioBannerRow = new Adw.ActionRow({
-            title: 'Audio Relay Active',
-            subtitle: '',
+        const scroller = new Gtk.ScrolledWindow({
+            hscrollbar_policy: Gtk.PolicyType.NEVER,
+            vscrollbar_policy: Gtk.PolicyType.AUTOMATIC,
+            vexpand: true,
+            hexpand: true,
+            child: clamp,
+        });
+        return scroller;
+    }
+
+    // -----------------------------------------------------------------------
+    // PAGE 1: Mesh & Devices (Hero Cards Grid + Active Live Banners)
+    // -----------------------------------------------------------------------
+    _buildMeshPage() {
+        const page = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 20});
+
+        // Live Active Sessions Container (only visible when Audio / Camera / Deskflow active)
+        this._liveSessionsBox = new Gtk.Box({
+            orientation: Gtk.Orientation.VERTICAL,
+            spacing: 10,
             visible: false,
-            use_markup: false,
         });
-        this._audioBannerRow.add_prefix(new Gtk.Image({icon_name: 'audio-speakers-symbolic'}));
-        const audioCtrlBox = new Gtk.Box({spacing: 8, valign: Gtk.Align.CENTER});
+        page.append(this._liveSessionsBox);
+
+        // Header Row for Trusted Mesh Grid
+        const meshHeader = new Gtk.Box({spacing: 12, valign: Gtk.Align.CENTER});
+        const kickerBox = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 3, hexpand: true});
+        this._meshHeadingKicker = makeSectionKicker('YOUR TRUSTED MESH');
+        kickerBox.append(this._meshHeadingKicker);
+        kickerBox.append(new Gtk.Label({
+            label: 'Connected devices sync clipboard automatically and appear natively in Dolphin & GNOME Files under Weave Devices.',
+            xalign: 0,
+            wrap: true,
+            css_classes: ['weave-muted'],
+        }));
+        meshHeader.append(kickerBox);
+
+        const openFilesBtn = makeActionButton('folder', 'Open ~/Weave', () => {
+            const path = `${GLib.get_home_dir()}/Weave`;
+            Gio.Subprocess.new(['xdg-open', path], Gio.SubprocessFlags.NONE);
+        });
+        meshHeader.append(openFilesBtn);
+        page.append(meshHeader);
+
+        // Responsive 2-Column Device Cards Grid
+        this._devicesGrid = new Gtk.FlowBox({
+            homogeneous: true,
+            min_children_per_line: 1,
+            max_children_per_line: 2,
+            row_spacing: 14,
+            column_spacing: 14,
+            selection_mode: Gtk.SelectionMode.NONE,
+            valign: Gtk.Align.START,
+        });
+        page.append(this._devicesGrid);
+
+        // Quick Connect Strip at bottom of Mesh page
+        const quickLinkCard = new Gtk.Box({
+            orientation: Gtk.Orientation.HORIZONTAL,
+            spacing: 14,
+            valign: Gtk.Align.CENTER,
+            css_classes: ['weave-card'],
+        });
+        quickLinkCard.append(makeIconTile('link', '#60a5fa', 'weave-icon-tile-blue', 18));
+        const qlText = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 2, hexpand: true});
+        qlText.append(new Gtk.Label({label: 'Direct IP / Tailscale Link', xalign: 0, css_classes: ['weave-card-title']}));
+        qlText.append(new Gtk.Label({
+            label: 'Need to connect across VLANs or Tailscale? Link a peer directly by host:port.',
+            xalign: 0,
+            wrap: true,
+            css_classes: ['weave-card-sub'],
+        }));
+        quickLinkCard.append(qlText);
+        quickLinkCard.append(makeActionButton('plus', 'Link Peer', () => {
+            this._navList.select_row(this._navRows[4]);
+        }, 'weave-primary-btn', '#ffffff'));
+        page.append(quickLinkCard);
+
+        return this._wrapScrolledPage(page);
+    }
+
+    // -----------------------------------------------------------------------
+    // PAGE 2: Mouse & Keyboard (Deskflow Visual Monitor Stage)
+    // -----------------------------------------------------------------------
+    _buildDeskflowPage() {
+        const page = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 20});
+
+        // Hero Status & Control Card
+        const hero = new Gtk.Box({
+            orientation: Gtk.Orientation.HORIZONTAL,
+            spacing: 16,
+            valign: Gtk.Align.CENTER,
+            css_classes: ['weave-card'],
+        });
+        this._deskHeroIcon = makeIconTile('mouse', '#60a5fa', 'weave-icon-tile-blue', 22);
+        hero.append(this._deskHeroIcon);
+
+        const heroText = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 4, hexpand: true});
+        const titleRow = new Gtk.Box({spacing: 10, valign: Gtk.Align.CENTER});
+        titleRow.append(new Gtk.Label({
+            label: 'Seamless Edge Control',
+            xalign: 0,
+            css_classes: ['weave-card-title'],
+        }));
+        this._deskHeroPill = makePill('Ready', 'weave-pill-muted');
+        titleRow.append(this._deskHeroPill);
+        heroText.append(titleRow);
+
+        this._deskStatusLabel = new Gtk.Label({
+            label: 'Arrange your monitors below, then enable to glide your cursor seamlessly between Linux PCs.',
+            xalign: 0,
+            wrap: true,
+            css_classes: ['weave-card-sub'],
+        });
+        heroText.append(this._deskStatusLabel);
+        hero.append(heroText);
+
+        const deskBtnBox = new Gtk.Box({spacing: 8, valign: Gtk.Align.CENTER});
+        this._deskStartBtn = makeActionButton('mouse', 'Enable Sharing', () => {
+            const edge = this._settings?.uc_edge || 'top';
+            const peerId = this._pickDeskflowPeerId();
+            this._toast('Starting Wayland InputCapture — approve portal prompt if shown…');
+            this._proxy?.StartDeskflowRemote(peerId, edge, ([msg], err) => {
+                this._toast(err ? `Deskflow error: ${err.message}` : msg);
+                this._refreshSnapshot();
+            });
+        }, 'weave-primary-btn', '#ffffff');
+        this._deskStopBtn = makeActionButton('stop', 'Stop Sharing', () => {
+            this._proxy?.StopDeskflowRemote(() => {
+                this._toast('Seamless Mouse & Keyboard stopped');
+                this._refreshSnapshot();
+            });
+        }, 'weave-stop-btn', '#fca5a5');
+        this._deskStopBtn.visible = false;
+        deskBtnBox.append(this._deskStartBtn);
+        deskBtnBox.append(this._deskStopBtn);
+        hero.append(deskBtnBox);
+        page.append(hero);
+
+        // Visual Monitor Arrangement Stage
+        const stageCard = new Gtk.Box({
+            orientation: Gtk.Orientation.VERTICAL,
+            spacing: 16,
+            css_classes: ['weave-desk-stage'],
+        });
+        const stageTop = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 4});
+        stageTop.append(makeSectionKicker('DISPLAY ARRANGEMENT'));
+        this._layoutHint = new Gtk.Label({
+            label: 'Click where your other PC sits relative to this screen:',
+            xalign: 0,
+            wrap: true,
+            css_classes: ['weave-muted'],
+        });
+        stageTop.append(this._layoutHint);
+        stageCard.append(stageTop);
+
+        const grid = new Gtk.Grid({
+            row_spacing: 12,
+            column_spacing: 12,
+            halign: Gtk.Align.CENTER,
+            row_homogeneous: true,
+            column_homogeneous: true,
+            margin_top: 6,
+            margin_bottom: 6,
+        });
+
+        const makeMonitorSlot = (edge, iconName, title, sub, col, row) => {
+            const btn = new Gtk.Button({css_classes: ['weave-monitor-slot']});
+            const vbox = new Gtk.Box({
+                orientation: Gtk.Orientation.VERTICAL,
+                spacing: 4,
+                halign: Gtk.Align.CENTER,
+                valign: Gtk.Align.CENTER,
+            });
+            const head = new Gtk.Box({spacing: 6, halign: Gtk.Align.CENTER});
+            head.append(svgIcon(iconName, 15, '#93c5fd', 2.2));
+            head.append(new Gtk.Label({label: title, css_classes: ['weave-nav-label']}));
+            vbox.append(head);
+            const subLbl = new Gtk.Label({label: sub, css_classes: ['weave-subtle']});
+            vbox.append(subLbl);
+            btn.set_child(vbox);
+            btn._subLabel = subLbl;
+            btn.connect('clicked', () => this._setSelectedEdge(edge, true));
+            this._edgeButtons[edge] = btn;
+            grid.attach(btn, col, row, 1, 1);
+        };
+
+        makeMonitorSlot('top', 'arrowUp', 'Above', 'Glide UP', 1, 0);
+        makeMonitorSlot('left', 'arrowLeft', 'Left', 'Glide LEFT', 0, 1);
+
+        // Center "This PC" Monitor Silhouette
+        const centerMonitor = new Gtk.Box({
+            orientation: Gtk.Orientation.VERTICAL,
+            spacing: 4,
+            halign: Gtk.Align.CENTER,
+            valign: Gtk.Align.CENTER,
+            css_classes: ['weave-monitor-center'],
+        });
+        const cHead = new Gtk.Box({spacing: 7, halign: Gtk.Align.CENTER});
+        cHead.append(svgIcon('laptop', 16, '#60a5fa', 2.0));
+        cHead.append(new Gtk.Label({label: 'This PC', css_classes: ['weave-card-title']}));
+        centerMonitor.append(cHead);
+        this._centerPcLabel = new Gtk.Label({
+            label: 'Primary Screen',
+            css_classes: ['weave-muted'],
+            ellipsize: Pango.EllipsizeMode.END,
+            max_width_chars: 18,
+        });
+        centerMonitor.append(this._centerPcLabel);
+        grid.attach(centerMonitor, 1, 1, 1, 1);
+
+        makeMonitorSlot('right', 'arrowRight', 'Right', 'Glide RIGHT', 2, 1);
+        makeMonitorSlot('bottom', 'arrowDown', 'Below', 'Glide DOWN', 1, 2);
+
+        stageCard.append(grid);
+        page.append(stageCard);
+
+        // Emergency Escape & Stability Guarantees Card
+        const safetyCard = new Gtk.Box({
+            orientation: Gtk.Orientation.VERTICAL,
+            spacing: 12,
+            css_classes: ['weave-card'],
+        });
+        safetyCard.append(makeSectionKicker('INSTANT RETURN SHORTCUTS & ANTI-FREEZE PROTECTION'));
+        safetyCard.append(new Gtk.Label({
+            label: 'Press any shortcut below at any time to immediately pull mouse & keyboard back to this PC. Held keys and mouse buttons are automatically released on switch or disconnect.',
+            xalign: 0,
+            wrap: true,
+            css_classes: ['weave-muted'],
+        }));
+        const keyRow = new Gtk.Box({spacing: 10, margin_top: 2});
+        for (const k of ['ScrollLock', 'Pause', 'Ctrl + Alt + Esc', 'Double-Tap Esc']) {
+            keyRow.append(new Gtk.Label({label: k, css_classes: ['weave-keycap']}));
+        }
+        safetyCard.append(keyRow);
+        page.append(safetyCard);
+
+        return this._wrapScrolledPage(page);
+    }
+
+    // -----------------------------------------------------------------------
+    // PAGE 3: Audio Relay & Continuity Camera Studio
+    // -----------------------------------------------------------------------
+    _buildMediaPage() {
+        const page = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 20});
+
+        // 1. Audio Relay Section
+        const audioCard = new Gtk.Box({
+            orientation: Gtk.Orientation.VERTICAL,
+            spacing: 16,
+            css_classes: ['weave-card'],
+        });
+
+        const audioTop = new Gtk.Box({spacing: 14, valign: Gtk.Align.CENTER});
+        audioTop.append(makeIconTile('audio', '#60a5fa', 'weave-icon-tile-blue', 20));
+        const audioHeaderTxt = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 2, hexpand: true});
+        const aTitleRow = new Gtk.Box({spacing: 10, valign: Gtk.Align.CENTER});
+        aTitleRow.append(new Gtk.Label({label: 'Audio Relay', xalign: 0, css_classes: ['weave-card-title']}));
+        this._audioStatusPill = makePill('Idle', 'weave-pill-muted');
+        aTitleRow.append(this._audioStatusPill);
+        audioHeaderTxt.append(aTitleRow);
+        this._audioStatusSub = new Gtk.Label({
+            label: 'Stream low-latency PipeWire audio to your phone or other Linux PC.',
+            xalign: 0,
+            wrap: true,
+            css_classes: ['weave-card-sub'],
+        });
+        audioHeaderTxt.append(this._audioStatusSub);
+        audioTop.append(audioHeaderTxt);
+
+        this._audioStopBtn = makeActionButton('stop', 'Stop Audio', () => {
+            this._proxy?.StopAudioRelayRemote(() => {
+                this._toast('Audio Relay stopped — restored default speaker');
+                this._refreshSnapshot();
+            });
+        }, 'weave-stop-btn', '#fca5a5');
+        this._audioStopBtn.visible = false;
+        audioTop.append(this._audioStopBtn);
+        audioCard.append(audioTop);
+
+        // Live Volume Control Strip (visible while Audio Relay is active)
+        this._audioVolBox = new Gtk.Box({
+            spacing: 12,
+            valign: Gtk.Align.CENTER,
+            visible: false,
+            margin_top: 2,
+        });
+        this._audioVolBox.append(new Gtk.Label({label: 'Remote Volume', css_classes: ['weave-muted']}));
         this._audioVolScale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 150, 5);
-        this._audioVolScale.set_size_request(130, -1);
+        this._audioVolScale.set_hexpand(true);
         this._audioVolScale.set_value(100);
         this._audioVolScale.set_draw_value(true);
         this._audioVolScale.connect('value-changed', () => {
@@ -140,159 +1214,146 @@ class WeaveSettingsApp {
             const v = Math.round(this._audioVolScale.get_value());
             this._proxy.SetAudioRelayVolumeRemote(v, () => {});
         });
-        const stopAudioBtn = new Gtk.Button({
-            label: 'Stop',
-            valign: Gtk.Align.CENTER,
-            css_classes: ['destructive-action'],
-        });
-        stopAudioBtn.connect('clicked', () => {
-            this._proxy?.StopAudioRelayRemote(() => {
-                this._toast('Audio Relay stopped — restored default speaker');
-                this._refreshAudioStatus();
-            });
-        });
-        audioCtrlBox.append(this._audioVolScale);
-        audioCtrlBox.append(stopAudioBtn);
-        this._audioBannerRow.add_suffix(audioCtrlBox);
-        this._devicesGroup.add(this._audioBannerRow);
+        this._audioVolBox.append(this._audioVolScale);
+        audioCard.append(this._audioVolBox);
 
-        // Live Camera / Webcam Active Banner with 1-click Stop button
-        this._camBannerRow = new Adw.ActionRow({
-            title: 'Camera / Webcam Active',
-            subtitle: '',
-            visible: false,
-            use_markup: false,
+        // Output Mode Segmented Control (Clean 3-option bar — ZERO truncation!)
+        audioCard.append(makeSectionKicker('OUTPUT ROUTING MODE'));
+        const segWrap = new Gtk.Box({
+            spacing: 6,
+            homogeneous: true,
+            css_classes: ['weave-segment-wrap'],
         });
-        this._camBannerRow.add_prefix(new Gtk.Image({icon_name: 'camera-web-symbolic'}));
-        const stopCamBtn = new Gtk.Button({
-            label: 'Stop Camera',
-            valign: Gtk.Align.CENTER,
-            css_classes: ['destructive-action'],
-        });
-        stopCamBtn.connect('clicked', () => {
-            this._proxy?.StopCameraRemote(() => {
-                this._toast('Camera / Webcam stopped');
-                this._refreshCameraStatus();
-            });
-        });
-        this._camBannerRow.add_suffix(stopCamBtn);
-        this._devicesGroup.add(this._camBannerRow);
+        const modeDefs = [
+            ['exclusive', 'Peer Only', 'Silence PC & control volume'],
+            ['both', 'Both Devices', 'PC + Peer simultaneously'],
+            ['virtual_only', 'Per-App Sink', 'Route selected apps only'],
+        ];
+        for (const [val, title, sub] of modeDefs) {
+            const btn = new Gtk.Button({css_classes: ['weave-segment-btn']});
+            const v = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 2, halign: Gtk.Align.CENTER});
+            v.append(new Gtk.Label({label: title, css_classes: ['weave-nav-label']}));
+            v.append(new Gtk.Label({label: sub, css_classes: ['weave-subtle']}));
+            btn.set_child(v);
+            btn.connect('clicked', () => this._selectAudioMode(val, true));
+            this._audioSegButtons[val] = btn;
+            segWrap.append(btn);
+        }
+        audioCard.append(segWrap);
 
-        this._audioModeModel = Gtk.StringList.new([
-            'Peer Only (Silence PC + Control Volume)',
-            'Both Devices (PC + Peer Simultaneously)',
-            'Per-App Virtual Output Device',
-        ]);
-        this._audioModeValues = ['exclusive', 'both', 'virtual_only'];
-        this._audioModeRow = new Adw.ComboRow({
-            title: 'Audio Relay Output Mode',
-            subtitle: 'Choose whether audio switches exclusively to your phone/peer or plays on both',
-            model: this._audioModeModel,
-            use_markup: false,
-        });
-        this._audioModeRow.connect('notify::selected', () => {
-            if (this._loadingSettings || !this._settings || !this._proxy)
-                return;
-            const idx = this._audioModeRow.selected;
-            this._settings.audio_relay_mode = this._audioModeValues[idx] || 'exclusive';
-            this._proxy.UpdateSettingsRemote(JSON.stringify(this._settings), () => {
-                this._toast(`Audio Relay mode: ${this._settings.audio_relay_mode}`);
-            });
-        });
-        this._devicesGroup.add(this._audioModeRow);
-        this._deviceRows = [];
-        page.add(this._devicesGroup);
-
-        // 2b. Deskflow-Style Seamless Mouse & Keyboard + Visual Display Arrangement
-        const deskGroup = new Adw.PreferencesGroup({
-            title: 'Seamless Mouse &amp; Keyboard (Deskflow Mode)',
-            description: 'Arrange your monitors below, then enable to glide your cursor straight off the screen edge onto your other PC',
-        });
-        this._deskStatusRow = new Adw.ActionRow({
-            title: 'Seamless Edge Control',
-            subtitle: 'Off — click Enable or select a screen position below',
-            use_markup: false,
-        });
-        this._deskStatusRow.add_prefix(new Gtk.Image({icon_name: 'input-mouse-symbolic'}));
-        const deskBtnBox = new Gtk.Box({spacing: 6, valign: Gtk.Align.CENTER});
-        this._deskStartBtn = new Gtk.Button({label: 'Enable', css_classes: ['suggested-action']});
-        this._deskStartBtn.connect('clicked', () => {
-            const edge = this._settings?.uc_edge || 'top';
-            const peerId = this._settings?.uc_peer_id || '';
-            this._toast('Starting Wayland InputCapture — approve portal prompt if shown…');
-            this._proxy?.StartDeskflowRemote(peerId, edge, ([msg], err) => {
-                this._toast(err ? `Deskflow error: ${err.message}` : msg);
-                this._refreshDeskflowStatus();
-            });
-        });
-        this._deskStopBtn = new Gtk.Button({label: 'Stop', css_classes: ['destructive-action'], visible: false});
-        this._deskStopBtn.connect('clicked', () => {
-            this._proxy?.StopDeskflowRemote(() => {
-                this._toast('Seamless Mouse & Keyboard stopped');
-                this._refreshDeskflowStatus();
-            });
-        });
-        deskBtnBox.append(this._deskStartBtn);
-        deskBtnBox.append(this._deskStopBtn);
-        this._deskStatusRow.add_suffix(deskBtnBox);
-        deskGroup.add(this._deskStatusRow);
-
-        // Interactive 3x3 Visual Display Arrangement Canvas
-        const layoutFrame = new Gtk.Box({
-            orientation: Gtk.Orientation.VERTICAL,
-            spacing: 10,
-            margin_top: 10,
-            margin_bottom: 10,
-            margin_start: 12,
-            margin_end: 12,
-            halign: Gtk.Align.CENTER,
-        });
-        this._layoutHint = new Gtk.Label({
-            label: 'Click where your OTHER PC sits relative to THIS PC:',
-            css_classes: ['dim-label'],
-        });
-        const grid = new Gtk.Grid({
+        // Quick Launch Audio Targets
+        audioCard.append(makeSectionKicker('STREAM AUDIO TO DEVICE'));
+        this._audioTargetsBox = new Gtk.FlowBox({
+            selection_mode: Gtk.SelectionMode.NONE,
             row_spacing: 8,
             column_spacing: 8,
-            halign: Gtk.Align.CENTER,
-            row_homogeneous: true,
-            column_homogeneous: true,
+            max_children_per_line: 3,
         });
-        this._edgeButtons = {};
-        const makeEdgeSlot = (edge, label, col, row) => {
-            const btn = new Gtk.ToggleButton({label});
-            btn.set_size_request(155, 52);
-            btn.connect('toggled', () => {
-                if (this._updatingEdgeUi || !btn.active)
-                    return;
-                this._setSelectedEdge(edge, true);
+        audioCard.append(this._audioTargetsBox);
+        page.append(audioCard);
+
+        // 2. Continuity Camera & Webcam Studio Section
+        const camCard = new Gtk.Box({
+            orientation: Gtk.Orientation.VERTICAL,
+            spacing: 16,
+            css_classes: ['weave-cam-studio'],
+        });
+
+        const camTop = new Gtk.Box({spacing: 14, valign: Gtk.Align.CENTER});
+        camTop.append(makeIconTile('camera', '#fbbf24', 'weave-icon-tile-amber', 20));
+        const camTxt = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 2, hexpand: true});
+        const cTitleRow = new Gtk.Box({spacing: 10, valign: Gtk.Align.CENTER});
+        cTitleRow.append(new Gtk.Label({label: 'Continuity Camera & Webcam', xalign: 0, css_classes: ['weave-card-title']}));
+        this._camStatusPill = makePill('Idle', 'weave-pill-muted');
+        cTitleRow.append(this._camStatusPill);
+        camTxt.append(cTitleRow);
+        this._camStatusSub = new Gtk.Label({
+            label: 'Use your phone rear lens or another PC webcam as a native /dev/video10 camera in Google Meet, Chrome, Firefox, Zoom & OBS.',
+            xalign: 0,
+            wrap: true,
+            css_classes: ['weave-card-sub'],
+        });
+        camTxt.append(this._camStatusSub);
+        camTop.append(camTxt);
+
+        this._camStopBtn = makeActionButton('stop', 'Stop Camera', () => {
+            this._proxy?.StopCameraRemote(() => {
+                this._toast('Camera / Webcam stopped');
+                this._refreshSnapshot();
             });
-            this._edgeButtons[edge] = btn;
-            grid.attach(btn, col, row, 1, 1);
-        };
-        makeEdgeSlot('top', '↑ Above (Top)', 1, 0);
-        makeEdgeSlot('left', '← Left', 0, 1);
-        const centerCard = new Gtk.Button({
-            label: 'This PC',
-            sensitive: false,
-            css_classes: ['accent'],
+        }, 'weave-stop-btn', '#fca5a5');
+        this._camStopBtn.visible = false;
+        camTop.append(this._camStopBtn);
+        camCard.append(camTop);
+
+        camCard.append(makeSectionKicker('START CAMERA FROM DEVICE'));
+        this._camTargetsBox = new Gtk.FlowBox({
+            selection_mode: Gtk.SelectionMode.NONE,
+            row_spacing: 8,
+            column_spacing: 8,
+            max_children_per_line: 3,
         });
-        centerCard.set_size_request(155, 52);
-        grid.attach(centerCard, 1, 1, 1, 1);
-        makeEdgeSlot('right', 'Right →', 2, 1);
-        makeEdgeSlot('bottom', '↓ Below (Bottom)', 1, 2);
+        camCard.append(this._camTargetsBox);
+        page.append(camCard);
 
-        layoutFrame.append(this._layoutHint);
-        layoutFrame.append(grid);
-        const layoutCardRow = new Adw.PreferencesRow({activatable: false, selectable: false});
-        layoutCardRow.set_child(layoutFrame);
-        deskGroup.add(layoutCardRow);
-        page.add(deskGroup);
+        return this._wrapScrolledPage(page);
+    }
 
-        // 3. Weave Account Key (BLE & Routerless P2P Continuity) + Direct Connect
+    // -----------------------------------------------------------------------
+    // PAGE 4: Continuity Toggles (Matching Mockup Settings Groups)
+    // -----------------------------------------------------------------------
+    _buildContinuityPage() {
+        const page = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 22});
+
+        const group1 = new Adw.PreferencesGroup({
+            title: 'Continuity Across All Devices',
+            description: 'Toggles apply instantaneously across KDE Plasma, GNOME Shell, and your encrypted mesh',
+        });
+        const coreDefs = [
+            ['clipboard_sync', 'Universal Clipboard', 'Instant sync for text, screenshots, and 2FA codes across Phone, CachyOS and Ubuntu'],
+            ['handoff_sync', 'App Handoff', 'Continue active browser tabs and apps via native notifications and dock badges'],
+            ['calls_audio', 'Native Calls and PipeWire Audio', 'Answer cellular calls on Linux with automatic MPRIS media pause and headset routing'],
+            ['notifications_sync', 'Unified Notifications and Inline Reply', 'Receive phone notifications and send WhatsApp/SMS replies directly from Linux'],
+            ['focus_sync', 'Two-Way Focus / Do Not Disturb Sync', 'Mirror Do Not Disturb state automatically across all trusted devices'],
+        ];
+        for (const [key, title, subtitle] of coreDefs) {
+            const row = new Adw.SwitchRow({title, subtitle, active: true, use_markup: false});
+            row.connect('notify::active', () => this._saveFeatureToggle(key, row.active));
+            this._switches[key] = row;
+            group1.add(row);
+        }
+        page.append(group1);
+
+        const group2 = new Adw.PreferencesGroup({
+            title: 'Hardware, Sharing and Security',
+            description: 'Direct LAN / Wi-Fi P2P transfers, virtual cameras, and BLE proximity security',
+        });
+        const hwDefs = [
+            ['airdrop_auto_accept', 'Auto-Accept AirDrop from Trusted Devices', 'Save incoming files directly to ~/Downloads/Weave without prompting'],
+            ['continuity_camera', 'Continuity Camera and Mic', 'Expose phone or remote PC camera as a native virtual webcam (/dev/video10)'],
+            ['instant_hotspot', 'Instant Hotspot and Routerless P2P', 'Wake phone hotspot or direct Wi-Fi P2P link automatically'],
+            ['proximity_unlock', 'Proximity Auto-Unlock and Walk-Away Lock', 'BLE RSSI and cryptographic proximity verification for KDE and GNOME lock screens'],
+        ];
+        for (const [key, title, subtitle] of hwDefs) {
+            const row = new Adw.SwitchRow({title, subtitle, active: true, use_markup: false});
+            row.connect('notify::active', () => this._saveFeatureToggle(key, row.active));
+            this._switches[key] = row;
+            group2.add(row);
+        }
+        page.append(group2);
+
+        return this._wrapScrolledPage(page);
+    }
+
+    // -----------------------------------------------------------------------
+    // PAGE 5: Network, Mesh Passphrase & Seamless Updates
+    // -----------------------------------------------------------------------
+    _buildNetworkPage() {
+        const page = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 22});
+
         const meshGroup = new Adw.PreferencesGroup({
-            title: 'Mesh Account &amp; Direct Link',
-            description: 'Use the same Mesh Passphrase on your devices for Apple-style BLE discovery &amp; routerless P2P',
+            title: 'Mesh Account and Direct Link',
+            description: 'Set the same Mesh Passphrase on your devices for automatic BLE discovery and routerless P2P',
         });
         this._accountKeyRow = new Adw.EntryRow({
             title: 'Weave Mesh Passphrase (Optional)',
@@ -304,13 +1365,13 @@ class WeaveSettingsApp {
             const key = this._accountKeyRow.get_text().trim();
             this._settings.mesh_account_key = key.length > 0 ? key : null;
             this._proxy.UpdateSettingsRemote(JSON.stringify(this._settings), (_r, err) => {
-                this._toast(err ? `Save failed: ${err.message}` : 'Mesh Account Key updated for BLE Continuity');
+                this._toast(err ? `Save failed: ${err.message}` : 'Mesh Passphrase updated');
             });
         });
         meshGroup.add(this._accountKeyRow);
 
         const connectRow = new Adw.EntryRow({
-            title: 'Direct Peer Address (host:port)',
+            title: 'Direct Peer Address (e.g. 192.168.1.128:42421)',
             show_apply_button: true,
         });
         connectRow.connect('apply', () => {
@@ -318,23 +1379,19 @@ class WeaveSettingsApp {
             if (!addr || !this._proxy)
                 return;
             this._proxy.ConnectPeerRemote(addr, (_res, err) => {
-                if (err)
-                    this._toast(`Connect failed: ${err.message}`);
-                else
-                    this._toast(`Connected to ${addr}`);
+                this._toast(err ? `Connect failed: ${err.message}` : `Connected to ${addr}`);
                 this._refreshAll();
             });
         });
         meshGroup.add(connectRow);
-        page.add(meshGroup);
+        page.append(meshGroup);
 
-        // 3b. Seamless Auto-Updates (GitHub Releases)
         const updateGroup = new Adw.PreferencesGroup({
             title: 'Seamless Updates (GitHub Releases)',
-            description: 'Update Weave across CachyOS, Ubuntu, and Android without manual reinstalls',
+            description: 'Automatically keep CachyOS, Ubuntu, and Android on the latest release without manual reinstalls',
         });
         this._updateRepoRow = new Adw.EntryRow({
-            title: 'GitHub Repository (e.g. username/weave)',
+            title: 'GitHub Repository (owner/repo)',
             show_apply_button: true,
         });
         this._updateRepoRow.connect('apply', () => {
@@ -343,14 +1400,14 @@ class WeaveSettingsApp {
             const repo = this._updateRepoRow.get_text().trim();
             this._settings.update_repo = repo.length > 0 ? repo : null;
             this._proxy.UpdateSettingsRemote(JSON.stringify(this._settings), (_r, err) => {
-                this._toast(err ? `Save failed: ${err.message}` : 'GitHub update repo saved');
+                this._toast(err ? `Save failed: ${err.message}` : 'Update repository saved');
             });
         });
         updateGroup.add(this._updateRepoRow);
 
         this._autoUpdateSwitch = new Adw.SwitchRow({
             title: 'Automatic Background Updates',
-            subtitle: 'Silently check GitHub Releases every 30 minutes and update automatically',
+            subtitle: 'Check GitHub Releases automatically every 30 minutes and hot-swap binaries',
             active: true,
             use_markup: false,
         });
@@ -362,12 +1419,11 @@ class WeaveSettingsApp {
 
         const updateActionRow = new Adw.ActionRow({
             title: 'Weave Updater',
-            subtitle: 'Checks GitHub Releases and hot-swaps binaries + extensions automatically',
+            subtitle: 'Hot-swaps daemon, CLI, Plasma widget, GNOME extension and desktop app',
             use_markup: false,
         });
-        const updBtnBox = new Gtk.Box({spacing: 6, valign: Gtk.Align.CENTER});
-        const checkUpdBtn = new Gtk.Button({label: 'Check'});
-        checkUpdBtn.connect('clicked', () => {
+        const updBtnBox = new Gtk.Box({spacing: 8, valign: Gtk.Align.CENTER});
+        updBtnBox.append(makeActionButton('refresh', 'Check', () => {
             const repo = this._updateRepoRow.get_text().trim();
             this._proxy?.CheckForUpdatesRemote(repo, ([raw], err) => {
                 if (err) {
@@ -381,60 +1437,24 @@ class WeaveSettingsApp {
                         : `Up to date (v${info.current_version})`);
                 } catch (_e) {}
             });
-        });
-        const installUpdBtn = new Gtk.Button({label: 'Update Now', css_classes: ['suggested-action']});
-        installUpdBtn.connect('clicked', () => {
+        }));
+        updBtnBox.append(makeActionButton('download', 'Update Now', () => {
             const repo = this._updateRepoRow.get_text().trim();
             this._toast('Downloading latest Weave release…');
             this._proxy?.ApplyUpdateRemote(repo, ([msg], err) => {
                 this._toast(err ? `Update failed: ${err.message}` : msg);
             });
-        });
-        updBtnBox.append(checkUpdBtn);
-        updBtnBox.append(installUpdBtn);
+        }, 'weave-primary-btn', '#ffffff'));
         updateActionRow.add_suffix(updBtnBox);
         updateGroup.add(updateActionRow);
-        page.add(updateGroup);
+        page.append(updateGroup);
 
-        // 4. Continuity Features
-        this._featuresGroup = new Adw.PreferencesGroup({
-            title: 'Continuity Features',
-            description: 'All toggles apply instantaneously across KDE Plasma, GNOME Shell, and your trusted mesh',
-        });
-        const defs = [
-            ['clipboard_sync', 'Universal Clipboard', 'Sync text, screenshots, and 2FA codes across Phone, CachyOS (KDE) and Ubuntu (GNOME)'],
-            ['airdrop_auto_accept', 'Auto-Accept AirDrop from Trusted Devices', 'Save incoming files directly to ~/Downloads/Weave without prompting'],
-            ['handoff_sync', 'App Handoff', 'Show active peer tabs and activities in Plasma notifications and GNOME Top Bar'],
-            ['focus_sync', 'Two-Way Focus / Do Not Disturb Sync', 'Mirror Do Not Disturb state automatically across all paired devices'],
-            ['notifications_sync', 'Unified Notifications & Inline Reply', 'Receive phone notifications and reply inline from Linux'],
-            ['calls_audio', 'Native Calls & PipeWire Audio', 'Answer phone calls on Linux with MPRIS media pause and headset routing'],
-            ['continuity_camera', 'Continuity Camera & Mic', 'Mount phone rear camera as a native virtual webcam (1080p/4K, auto-rotates upright)'],
-            ['instant_hotspot', 'Instant Hotspot & Routerless P2P', 'Wake phone hotspot or direct Wi-Fi P2P link'],
-            ['proximity_unlock', 'Proximity Auto-Unlock & Walk-Away Lock', 'BLE RSSI and cryptographic proximity verification for KDE and GNOME lock screens'],
-        ];
-
-        for (const [key, title, subtitle] of defs) {
-            const row = new Adw.SwitchRow({title, subtitle, active: true, use_markup: false});
-            row.connect('notify::active', () => this._saveFeatureToggle(key, row.active));
-            this._switches[key] = row;
-            this._featuresGroup.add(row);
-        }
-        page.add(this._featuresGroup);
-
-        toolbarView.set_content(page);
-        this._toastOverlay.set_child(toolbarView);
-
-        this._window = new Adw.ApplicationWindow({
-            application: this._app,
-            default_width: 900,
-            default_height: 820,
-            content: this._toastOverlay,
-        });
-
-        this._initDbus();
-        this._window.present();
+        return this._wrapScrolledPage(page);
     }
 
+    // -----------------------------------------------------------------------
+    // D-Bus Connection & Debounced Reactive Refresh (Zero Background Polling!)
+    // -----------------------------------------------------------------------
     _initDbus() {
         this._proxy = new WeaveProxy(
             Gio.DBus.session,
@@ -442,103 +1462,25 @@ class WeaveSettingsApp {
             OBJECT_PATH,
             (_proxy, err) => {
                 if (err) {
-                    this._toast('weaved daemon is not running');
+                    this._sidebarMeshSub.set_label('weaved offline');
+                    this._toast('weaved daemon is not running — run: systemctl --user start weaved');
                     return;
                 }
                 this._refreshAll();
             }
         );
-        this._proxy.connectSignal('DevicesChanged', () => this._refreshDevices());
-        this._proxy.connectSignal('AudioRelayChanged', () => this._refreshAudioStatus());
-        this._proxy.connectSignal('CameraStatusChanged', () => this._refreshCameraStatus());
+        this._proxy.connectSignal('DevicesChanged', () => this._scheduleRefresh());
+        this._proxy.connectSignal('AudioRelayChanged', () => this._scheduleRefresh());
+        this._proxy.connectSignal('CameraStatusChanged', () => this._scheduleRefresh());
     }
 
-    _setSelectedEdge(edge, save) {
-        this._updatingEdgeUi = true;
-        for (const [k, btn] of Object.entries(this._edgeButtons)) {
-            btn.active = (k === edge);
-            if (k === edge)
-                btn.add_css_class('suggested-action');
-            else
-                btn.remove_css_class('suggested-action');
-        }
-        const dirWord = edge === 'top' ? 'UP' : edge === 'bottom' ? 'DOWN' : edge === 'left' ? 'LEFT' : 'RIGHT';
-        this._layoutHint.set_label(`Selected: Glide mouse ${dirWord} off this screen to reach your other PC (ScrollLock returns)`);
-        this._updatingEdgeUi = false;
-
-        if (save && this._settings && this._proxy) {
-            this._settings.uc_edge = edge;
-            this._proxy.UpdateSettingsRemote(JSON.stringify(this._settings), () => {
-                this._toast(`Display position saved: other PC is ${edge.toUpperCase()} of this PC`);
-            });
-        }
-    }
-
-    _refreshCameraStatus() {
-        if (!this._proxy || !this._proxy.g_name_owner)
-            return;
-        this._proxy.GetCameraStatusRemote(([raw], err) => {
-            if (err)
-                return;
-            try {
-                const st = JSON.parse(raw);
-                if (st.active) {
-                    this._camBannerRow.subtitle = st.direction === 'sending'
-                        ? `Sharing this PC's webcam → ${st.peer_name}`
-                        : `Receiving live camera from ${st.peer_name} (/dev/video10)`;
-                    this._camBannerRow.visible = true;
-                } else {
-                    this._camBannerRow.visible = false;
-                }
-            } catch (_e) {}
-        });
-    }
-
-    _refreshDeskflowStatus() {
-        if (!this._proxy || !this._proxy.g_name_owner)
-            return;
-        this._proxy.GetDeskflowStatusRemote(([raw], err) => {
-            if (err)
-                return;
-            try {
-                const st = JSON.parse(raw);
-                if (st.active) {
-                    const edge = (st.edge || 'top').toUpperCase();
-                    this._deskStatusRow.subtitle = st.role === 'server'
-                        ? `Active — glide mouse ${edge} to control ${st.peer_name} (ScrollLock returns)`
-                        : `Receiving mouse & keyboard from primary PC (glide ${edge} to return)`;
-                    this._deskStartBtn.visible = false;
-                    this._deskStopBtn.visible = true;
-                } else {
-                    this._deskStatusRow.subtitle = 'Off — choose display position below and click Enable';
-                    this._deskStartBtn.visible = true;
-                    this._deskStopBtn.visible = false;
-                }
-            } catch (_e) {}
-        });
-    }
-
-    _refreshAudioStatus() {
-        if (!this._proxy || !this._proxy.g_name_owner)
-            return;
-        this._proxy.GetAudioRelayStatusRemote(([raw], err) => {
-            if (err)
-                return;
-            try {
-                const st = JSON.parse(raw);
-                if (st.active) {
-                    const modeLbl = st.mode === 'both' ? 'Both Devices' : st.mode === 'virtual_only' ? 'Per-App Sink' : 'Peer Only';
-                    this._audioBannerRow.subtitle = st.direction === 'send_to_peer'
-                        ? `Playing PC audio on ${st.peer_name} (${modeLbl})`
-                        : `Playing live audio from ${st.peer_name} on PipeWire`;
-                    this._updatingAudioSlider = true;
-                    this._audioVolScale.set_value(st.volume_percent ?? 100);
-                    this._updatingAudioSlider = false;
-                    this._audioBannerRow.visible = true;
-                } else {
-                    this._audioBannerRow.visible = false;
-                }
-            } catch (_e) {}
+    _scheduleRefresh() {
+        if (this._debounceTimer)
+            GLib.source_remove(this._debounceTimer);
+        this._debounceTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 140, () => {
+            this._debounceTimer = 0;
+            this._refreshSnapshot();
+            return GLib.SOURCE_REMOVE;
         });
     }
 
@@ -547,188 +1489,617 @@ class WeaveSettingsApp {
             return;
 
         this._proxy.GetLocalDeviceRemote(([raw], err) => {
-            if (err)
-                return;
-            try {
-                const dev = JSON.parse(raw);
-                const bat = dev.battery_percent != null ? ` • Battery ${dev.battery_percent}%` : '';
-                this._localRow.title = dev.device_name;
-                this._localRow.subtitle = `${dev.os_name}${bat} • ID ${dev.device_id.slice(0, 8)}`;
-                this._localIcon.icon_name = dev.kind === 'desktop' ? 'computer-symbolic' : 'laptop-symbolic';
-            } catch (_e) {}
+            if (!err) {
+                try {
+                    this._localDevice = JSON.parse(raw);
+                    this._centerPcLabel.set_label(this._localDevice.device_name || 'This PC');
+                    this._renderDevicesGrid();
+                } catch (_e) {}
+            }
         });
 
         this._proxy.GetSettingsRemote(([raw], err) => {
-            if (err)
-                return;
-            try {
-                this._settings = JSON.parse(raw);
-                this._loadingSettings = true;
-                for (const [key, row] of Object.entries(this._switches)) {
-                    if (key in this._settings)
-                        row.active = Boolean(this._settings[key]);
-                }
-                if (this._settings.mesh_account_key)
-                    this._accountKeyRow.set_text(this._settings.mesh_account_key);
-                if (this._settings.update_repo)
-                    this._updateRepoRow.set_text(this._settings.update_repo);
-                if (this._settings.audio_relay_mode) {
-                    const idx = this._audioModeValues.indexOf(this._settings.audio_relay_mode);
-                    if (idx >= 0)
-                        this._audioModeRow.selected = idx;
-                }
-                this._setSelectedEdge(this._settings.uc_edge || 'top', false);
-                this._loadingSettings = false;
-            } catch (_e) {}
+            if (!err) {
+                try {
+                    this._settings = JSON.parse(raw);
+                    this._loadingSettings = true;
+                    for (const [key, row] of Object.entries(this._switches)) {
+                        if (key in this._settings)
+                            row.active = Boolean(this._settings[key]);
+                    }
+                    if (this._settings.mesh_account_key)
+                        this._accountKeyRow.set_text(this._settings.mesh_account_key);
+                    if (this._settings.update_repo)
+                        this._updateRepoRow.set_text(this._settings.update_repo);
+                    this._selectAudioMode(this._settings.audio_relay_mode || 'exclusive', false);
+                    this._setSelectedEdge(this._settings.uc_edge || 'top', false);
+                    this._loadingSettings = false;
+                } catch (_e) {}
+            }
         });
 
-        this._refreshDevices();
-        this._refreshAudioStatus();
-        this._refreshCameraStatus();
-        this._refreshDeskflowStatus();
+        this._refreshSnapshot();
     }
 
-    _refreshDevices() {
+    _refreshSnapshot() {
         if (!this._proxy || !this._proxy.g_name_owner)
             return;
 
-        this._proxy.ListDevicesRemote(([raw], err) => {
-            if (err)
-                return;
-            for (const r of this._deviceRows)
-                this._devicesGroup.remove(r);
-            this._deviceRows = [];
-
-            let devices = [];
-            try {
-                devices = JSON.parse(raw);
-            } catch (_e) {}
-
-            if (devices.length === 0) {
-                const empty = new Adw.ActionRow({
-                    title: 'No nearby devices found yet',
-                    subtitle: 'Ensure Weave is running on your Ubuntu desktop or Android phone.',
-                    use_markup: false,
-                });
-                this._devicesGroup.add(empty);
-                this._deviceRows.push(empty);
+        this._proxy.GetStatusSnapshotRemote(([raw], err) => {
+            if (err) {
+                // Graceful fallback if talking to an older daemon during upgrade
+                this._fallbackRefresh();
                 return;
             }
+            try {
+                const snap = JSON.parse(raw);
+                this._devices = Array.isArray(snap.devices) ? snap.devices : [];
+                this._audioStatus = snap.audio || {active: false};
+                this._cameraStatus = snap.camera || {active: false};
+                this._deskflowStatus = snap.deskflow || {active: false};
+                this._applySnapshotToUi();
+            } catch (_e) {}
+        });
+    }
 
-            for (const dev of devices) {
-                const bat = dev.battery_percent != null ? ` • ${dev.battery_percent}%` : '';
-                const state = dev.connected && dev.trusted
-                    ? 'Connected • E2EE'
-                    : dev.pairing_pending
-                        ? `Pairing requested • Verify [${dev.sas_code ?? ''}]`
-                        : dev.trusted
-                            ? 'Trusted • Offline'
-                            : 'Nearby • Unpaired';
-
-                const row = new Adw.ActionRow({
-                    title: dev.device_name,
-                    subtitle: `${dev.os_name}${bat} — ${state}`,
-                    title_lines: 1,
-                    subtitle_lines: 1,
-                    use_markup: false,
-                });
-                const icon = dev.kind === 'phone' ? 'phone-symbolic' : dev.kind === 'desktop' ? 'computer-symbolic' : 'laptop-symbolic';
-                row.add_prefix(new Gtk.Image({icon_name: icon}));
-
-                const btnBox = new Gtk.Box({spacing: 6, valign: Gtk.Align.CENTER});
-                if (dev.pairing_pending) {
-                    const acceptBtn = new Gtk.Button({label: 'Trust', css_classes: ['suggested-action']});
-                    acceptBtn.connect('clicked', () => {
-                        this._proxy.AcceptPairRemote(dev.device_id, () => {
-                            this._toast(`Trusted ${dev.device_name}`);
-                            this._refreshDevices();
-                        });
-                    });
-                    const rejectBtn = new Gtk.Button({label: 'Decline'});
-                    rejectBtn.connect('clicked', () => {
-                        this._proxy.RejectPairRemote(dev.device_id, () => this._refreshDevices());
-                    });
-                    btnBox.append(acceptBtn);
-                    btnBox.append(rejectBtn);
-                } else if (!dev.trusted) {
-                    const pairBtn = new Gtk.Button({label: 'Pair', css_classes: ['suggested-action']});
-                    pairBtn.connect('clicked', () => {
-                        this._proxy.RequestPairRemote(dev.device_id, ([sas], err2) => {
-                            if (err2)
-                                this._toast(`Pair error: ${err2.message}`);
-                            else
-                                this._toast(`Verify code [${sas}] on ${dev.device_name}`);
-                        });
-                    });
-                    btnBox.append(pairBtn);
-                } else {
-                    if (dev.connected) {
-                        const filesBtn = new Gtk.Button({label: 'Files'});
-                        filesBtn.connect('clicked', () => {
-                            const target = `${GLib.get_home_dir()}/Weave/${dev.device_name}/Photos`;
-                            const fallback = `${GLib.get_home_dir()}/Weave`;
-                            const openPath = GLib.file_test(target, GLib.FileTest.EXISTS) ? target : fallback;
-                            Gio.Subprocess.new(['xdg-open', openPath], Gio.SubprocessFlags.NONE);
-                        });
-                        btnBox.append(filesBtn);
-
-                        const audioBtn = new Gtk.Button({
-                            label: 'Audio',
-                            tooltip_text: `Play this PC's audio on ${dev.device_name}`,
-                        });
-                        audioBtn.connect('clicked', () => {
-                            const mode = this._settings?.audio_relay_mode || 'exclusive';
-                            this._proxy.StartAudioRelayModeRemote(dev.device_id, 'send_to_peer', mode, (_r, e) => {
-                                this._toast(e ? `Audio Relay error: ${e.message}` : `Playing PC audio on ${dev.device_name} (${mode})`);
-                                this._refreshAudioStatus();
-                            });
-                        });
-                        btnBox.append(audioBtn);
-
-                        if (dev.kind !== 'phone') {
-                            const ctrlBtn = new Gtk.Button({
-                                label: 'Mouse & KB',
-                                tooltip_text: `Enable Deskflow seamless edge sharing with ${dev.device_name}`,
-                            });
-                            ctrlBtn.connect('clicked', () => {
-                                const edge = this._settings?.uc_edge || 'top';
-                                this._proxy.StartDeskflowRemote(dev.device_id, edge, ([msg], e) => {
-                                    this._toast(e ? `Deskflow error: ${e.message}` : msg);
-                                    this._refreshDeskflowStatus();
-                                });
-                            });
-                            btnBox.append(ctrlBtn);
-                        }
-
-                        const camBtn = new Gtk.Button({label: dev.kind === 'phone' ? 'Cam' : 'Webcam'});
-                        camBtn.connect('clicked', () => {
-                            this._proxy.ControlCameraRemote(dev.device_id, 'start', 'rear_wide', false, true, (_r, e) => {
-                                this._toast(e ? `Camera error: ${e.message}` : `Camera sharing started from ${dev.device_name}`);
-                                this._refreshCameraStatus();
-                            });
-                        });
-                        btnBox.append(camBtn);
-                        const ringBtn = new Gtk.Button({label: 'Ring'});
-                        ringBtn.connect('clicked', () => {
-                            this._proxy.RingDeviceRemote(dev.device_id, () => this._toast(`Ringing ${dev.device_name}`));
-                        });
-                        btnBox.append(ringBtn);
-                    }
-                    const unpairBtn = new Gtk.Button({label: 'Unpair', css_classes: ['destructive-action']});
-                    unpairBtn.connect('clicked', () => {
-                        this._proxy.UnpairRemote(dev.device_id, () => {
-                            this._toast(`Unpaired ${dev.device_name}`);
-                            this._refreshDevices();
-                        });
-                    });
-                    btnBox.append(unpairBtn);
-                }
-
-                row.add_suffix(btnBox);
-                this._devicesGroup.add(row);
-                this._deviceRows.push(row);
+    _fallbackRefresh() {
+        this._proxy.ListDevicesRemote(([raw], err) => {
+            if (!err) {
+                try {
+                    this._devices = JSON.parse(raw);
+                    this._applySnapshotToUi();
+                } catch (_e) {}
             }
         });
+        this._proxy.GetAudioRelayStatusRemote(([raw], err) => {
+            if (!err) {
+                try {
+                    this._audioStatus = JSON.parse(raw);
+                    this._applySnapshotToUi();
+                } catch (_e) {}
+            }
+        });
+        this._proxy.GetCameraStatusRemote(([raw], err) => {
+            if (!err) {
+                try {
+                    this._cameraStatus = JSON.parse(raw);
+                    this._applySnapshotToUi();
+                } catch (_e) {}
+            }
+        });
+        this._proxy.GetDeskflowStatusRemote(([raw], err) => {
+            if (!err) {
+                try {
+                    this._deskflowStatus = JSON.parse(raw);
+                    this._applySnapshotToUi();
+                } catch (_e) {}
+            }
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // UI State Projection
+    // -----------------------------------------------------------------------
+    _applySnapshotToUi() {
+        const connectedCount = this._devices.filter(d => d.connected).length;
+        const totalMesh = 1 + this._devices.length;
+
+        // Sidebar status & badges
+        if (connectedCount > 0) {
+            this._sidebarMeshSub.set_label(`${connectedCount} connected • E2EE`);
+            this._sidebarMeshSub.set_css_classes(['weave-brand-sub']);
+            this._headerLivePill.set_label(`● ${connectedCount} Online`);
+            this._headerLivePill.set_css_classes(['weave-pill-green']);
+        } else {
+            this._sidebarMeshSub.set_label('Scanning LAN & BLE…');
+            this._sidebarMeshSub.set_css_classes(['weave-brand-sub-idle']);
+            this._headerLivePill.set_label('Scanning');
+            this._headerLivePill.set_css_classes(['weave-pill-muted']);
+        }
+
+        this._navBadges.mesh.set_label(String(totalMesh));
+        this._navBadges.mesh.visible = true;
+
+        if (this._deskflowStatus.active) {
+            this._navBadges.deskflow.set_label('LIVE');
+            this._navBadges.deskflow.set_css_classes(['weave-nav-badge-live']);
+            this._navBadges.deskflow.visible = true;
+        } else {
+            this._navBadges.deskflow.visible = false;
+        }
+
+        if (this._audioStatus.active || this._cameraStatus.active) {
+            this._navBadges.media.set_label('LIVE');
+            this._navBadges.media.set_css_classes(['weave-nav-badge-live']);
+            this._navBadges.media.visible = true;
+        } else {
+            this._navBadges.media.visible = false;
+        }
+
+        this._meshHeadingKicker.set_label(`YOUR TRUSTED MESH (${totalMesh} ${totalMesh === 1 ? 'DEVICE' : 'DEVICES'})`);
+
+        this._renderLiveBanners();
+        this._renderDevicesGrid();
+        this._renderDeskflowState();
+        this._renderMediaState();
+    }
+
+    _renderLiveBanners() {
+        clearBox(this._liveSessionsBox);
+        let anyLive = false;
+
+        if (this._deskflowStatus.active) {
+            anyLive = true;
+            const edge = (this._deskflowStatus.edge || 'top').toUpperCase();
+            const desc = this._deskflowStatus.role === 'server'
+                ? `Glide cursor ${edge} onto ${this._deskflowStatus.peer_name} • ScrollLock returns`
+                : `Receiving shared mouse & keyboard (glide ${edge} to return)`;
+            const row = new Gtk.Box({spacing: 12, valign: Gtk.Align.CENTER, css_classes: ['weave-live-banner-blue']});
+            row.append(makeIconTile('mouse', '#60a5fa', 'weave-icon-tile-blue', 18));
+            const txt = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 2, hexpand: true});
+            txt.append(new Gtk.Label({label: 'Mouse & Keyboard Sharing Active', xalign: 0, css_classes: ['weave-card-title']}));
+            txt.append(new Gtk.Label({label: desc, xalign: 0, wrap: true, css_classes: ['weave-card-sub']}));
+            row.append(txt);
+            row.append(makeActionButton('stop', 'Stop', () => {
+                this._proxy?.StopDeskflowRemote(() => {
+                    this._toast('Seamless Mouse & Keyboard stopped');
+                    this._refreshSnapshot();
+                });
+            }, 'weave-stop-btn', '#fca5a5'));
+            this._liveSessionsBox.append(row);
+        }
+
+        if (this._audioStatus.active) {
+            anyLive = true;
+            const modeLbl = this._audioStatus.mode === 'both'
+                ? 'Both Devices'
+                : this._audioStatus.mode === 'virtual_only'
+                    ? 'Per-App Sink'
+                    : 'Peer Only';
+            const desc = this._audioStatus.direction === 'send_to_peer'
+                ? `Playing PC audio on ${this._audioStatus.peer_name} (${modeLbl})`
+                : `Receiving live audio from ${this._audioStatus.peer_name}`;
+            const row = new Gtk.Box({spacing: 12, valign: Gtk.Align.CENTER, css_classes: ['weave-live-banner-green']});
+            row.append(makeIconTile('audio', '#4ade80', 'weave-icon-tile-green', 18));
+            const txt = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 2, hexpand: true});
+            txt.append(new Gtk.Label({label: 'Audio Relay Live', xalign: 0, css_classes: ['weave-card-title']}));
+            txt.append(new Gtk.Label({label: desc, xalign: 0, wrap: true, css_classes: ['weave-card-sub']}));
+            row.append(txt);
+            row.append(makeActionButton('audio', 'Controls', () => {
+                this._navList.select_row(this._navRows[2]);
+            }));
+            row.append(makeActionButton('stop', 'Stop', () => {
+                this._proxy?.StopAudioRelayRemote(() => {
+                    this._toast('Audio Relay stopped');
+                    this._refreshSnapshot();
+                });
+            }, 'weave-stop-btn', '#fca5a5'));
+            this._liveSessionsBox.append(row);
+        }
+
+        if (this._cameraStatus.active) {
+            anyLive = true;
+            const desc = this._cameraStatus.direction === 'sending'
+                ? `Sharing this PC's webcam → ${this._cameraStatus.peer_name}`
+                : `Live from ${this._cameraStatus.peer_name} on /dev/video10`;
+            const row = new Gtk.Box({spacing: 12, valign: Gtk.Align.CENTER, css_classes: ['weave-live-banner-amber']});
+            row.append(makeIconTile('camera', '#fbbf24', 'weave-icon-tile-amber', 18));
+            const txt = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 2, hexpand: true});
+            txt.append(new Gtk.Label({label: 'Camera / Webcam Live', xalign: 0, css_classes: ['weave-card-title']}));
+            txt.append(new Gtk.Label({label: desc, xalign: 0, wrap: true, css_classes: ['weave-card-sub']}));
+            row.append(txt);
+            row.append(makeActionButton('stop', 'Stop Camera', () => {
+                this._proxy?.StopCameraRemote(() => {
+                    this._toast('Camera stopped');
+                    this._refreshSnapshot();
+                });
+            }, 'weave-stop-btn', '#fca5a5'));
+            this._liveSessionsBox.append(row);
+        }
+
+        this._liveSessionsBox.visible = anyLive;
+    }
+
+    _renderDevicesGrid() {
+        clearFlowBox(this._devicesGrid);
+
+        // Card 1: This Device (Always first, accented blue like the mockup)
+        this._devicesGrid.append(this._buildLocalDeviceCard());
+
+        // Peer Cards (Connected first, then pending, then offline)
+        const sorted = [...this._devices].sort((a, b) => {
+            const score = d => (d.connected ? 3 : d.pairing_pending ? 2 : d.trusted ? 1 : 0);
+            return score(b) - score(a);
+        });
+
+        for (const dev of sorted) {
+            this._devicesGrid.append(this._buildPeerDeviceCard(dev));
+        }
+    }
+
+    _buildLocalDeviceCard() {
+        const card = new Gtk.Box({
+            orientation: Gtk.Orientation.VERTICAL,
+            spacing: 12,
+            css_classes: ['weave-card-self'],
+        });
+
+        const dev = this._localDevice || {
+            device_name: 'This PC',
+            os_name: 'Linux',
+            kind: 'laptop',
+            device_id: '--------',
+            battery_percent: null,
+        };
+        const iconName = dev.kind === 'desktop' ? 'desktop' : 'laptop';
+
+        const topRow = new Gtk.Box({spacing: 10, valign: Gtk.Align.CENTER});
+        topRow.append(makeIconTile(iconName, '#60a5fa', 'weave-icon-tile-blue', 20));
+        topRow.append(new Gtk.Box({hexpand: true}));
+        topRow.append(makePill('This Device', 'weave-pill-blue'));
+        card.append(topRow);
+
+        const info = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 3});
+        info.append(new Gtk.Label({
+            label: dev.device_name,
+            xalign: 0,
+            wrap: true,
+            css_classes: ['weave-card-title'],
+        }));
+        const bat = dev.battery_percent != null ? ` • ${dev.battery_percent}%` : '';
+        info.append(new Gtk.Label({
+            label: `${dev.os_name}${bat} • ID ${(dev.device_id || '').slice(0, 8)}`,
+            xalign: 0,
+            wrap: true,
+            css_classes: ['weave-card-sub'],
+        }));
+        card.append(info);
+
+        const footer = new Gtk.Box({spacing: 8, margin_top: 4, valign: Gtk.Align.END, vexpand: true});
+        footer.append(makePill('Ed25519 • E2EE', 'weave-pill-muted'));
+        card.append(footer);
+
+        const wrap = new Gtk.FlowBoxChild({can_focus: false, child: card});
+        return wrap;
+    }
+
+    _buildPeerDeviceCard(dev) {
+        const isOnline = Boolean(dev.connected && dev.trusted);
+        const card = new Gtk.Box({
+            orientation: Gtk.Orientation.VERTICAL,
+            spacing: 12,
+            css_classes: [isOnline ? 'weave-card-connected' : 'weave-card'],
+        });
+
+        const iconName = dev.kind === 'phone' ? 'phone' : dev.kind === 'desktop' ? 'desktop' : 'laptop';
+
+        // Top Row: Icon Tile + Status Pill + Overflow Menu (Unpair)
+        const topRow = new Gtk.Box({spacing: 8, valign: Gtk.Align.CENTER});
+        topRow.append(makeIconTile(
+            iconName,
+            isOnline ? '#4ade80' : '#94a3b8',
+            isOnline ? 'weave-icon-tile-green' : 'weave-icon-tile',
+            20
+        ));
+        topRow.append(new Gtk.Box({hexpand: true}));
+
+        if (isOnline) {
+            topRow.append(makePill('● Connected', 'weave-pill-green'));
+        } else if (dev.pairing_pending) {
+            topRow.append(makePill('● Verify Code', 'weave-pill-amber'));
+        } else if (dev.trusted) {
+            topRow.append(makePill('Offline', 'weave-pill-muted'));
+        } else {
+            topRow.append(makePill('Nearby', 'weave-pill-blue'));
+        }
+
+        if (dev.trusted) {
+            const menuBtn = new Gtk.MenuButton({
+                css_classes: ['weave-ghost-icon'],
+                tooltip_text: 'Device Options',
+                child: svgIcon('more', 16, '#94a3b8', 2.0),
+            });
+            const popBox = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 6, margin_top: 6, margin_bottom: 6, margin_start: 6, margin_end: 6});
+            const unpairBtn = makeActionButton('stop', 'Unpair Device', () => {
+                menuBtn.popdown();
+                this._proxy?.UnpairRemote(dev.device_id, () => {
+                    this._toast(`Unpaired ${dev.device_name}`);
+                    this._refreshSnapshot();
+                });
+            }, 'weave-stop-btn', '#fca5a5');
+            popBox.append(unpairBtn);
+            const pop = new Gtk.Popover({child: popBox});
+            menuBtn.set_popover(pop);
+            topRow.append(menuBtn);
+        }
+        card.append(topRow);
+
+        // Device Name + Subtitle (Never crushed!)
+        const info = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 3});
+        info.append(new Gtk.Label({
+            label: dev.device_name,
+            xalign: 0,
+            wrap: true,
+            css_classes: ['weave-card-title'],
+        }));
+        const metaParts = [dev.os_name || 'Device'];
+        if (dev.battery_percent != null)
+            metaParts.push(`${dev.battery_percent}% Battery`);
+        if (isOnline && dev.address)
+            metaParts.push(dev.address.split(':')[0]);
+        else if (dev.trusted && !dev.connected)
+            metaParts.push('Trusted');
+        info.append(new Gtk.Label({
+            label: metaParts.join(' • '),
+            xalign: 0,
+            wrap: true,
+            css_classes: ['weave-card-sub'],
+        }));
+        card.append(info);
+
+        // Action Area
+        if (dev.pairing_pending) {
+            if (dev.sas_code) {
+                const sas = new Gtk.Label({
+                    label: dev.sas_code,
+                    halign: Gtk.Align.CENTER,
+                    css_classes: ['weave-sas-box'],
+                });
+                card.append(sas);
+            }
+            const pairRow = new Gtk.Box({spacing: 8, homogeneous: true, margin_top: 4});
+            pairRow.append(makeActionButton('check', 'Trust Device', () => {
+                this._proxy?.AcceptPairRemote(dev.device_id, () => {
+                    this._toast(`Trusted ${dev.device_name}`);
+                    this._refreshSnapshot();
+                });
+            }, 'weave-primary-btn', '#ffffff'));
+            pairRow.append(makeActionButton(null, 'Decline', () => {
+                this._proxy?.RejectPairRemote(dev.device_id, () => this._refreshSnapshot());
+            }));
+            card.append(pairRow);
+        } else if (!dev.trusted) {
+            const pairRow = new Gtk.Box({spacing: 8, margin_top: 4});
+            pairRow.append(makeActionButton('plus', 'Pair Device', () => {
+                this._proxy?.RequestPairRemote(dev.device_id, ([sas], err) => {
+                    this._toast(err ? `Pair error: ${err.message}` : `Verify code [${sas}] on ${dev.device_name}`);
+                    this._refreshSnapshot();
+                });
+            }, 'weave-primary-btn', '#ffffff'));
+            card.append(pairRow);
+        } else if (isOnline) {
+            const actionsFlow = new Gtk.FlowBox({
+                selection_mode: Gtk.SelectionMode.NONE,
+                row_spacing: 7,
+                column_spacing: 7,
+                max_children_per_line: 3,
+                margin_top: 4,
+                vexpand: true,
+                valign: Gtk.Align.END,
+            });
+
+            actionsFlow.append(new Gtk.FlowBoxChild({
+                can_focus: false,
+                child: makeActionButton('folder', dev.kind === 'phone' ? 'Photos' : 'Files', () => {
+                    const target = `${GLib.get_home_dir()}/Weave/${dev.device_name}/Photos`;
+                    const fallback = `${GLib.get_home_dir()}/Weave`;
+                    const openPath = GLib.file_test(target, GLib.FileTest.EXISTS) ? target : fallback;
+                    Gio.Subprocess.new(['xdg-open', openPath], Gio.SubprocessFlags.NONE);
+                }),
+            }));
+
+            actionsFlow.append(new Gtk.FlowBoxChild({
+                can_focus: false,
+                child: makeActionButton('audio', 'Play Audio', () => {
+                    const mode = this._settings?.audio_relay_mode || 'exclusive';
+                    this._proxy?.StartAudioRelayModeRemote(dev.device_id, 'send_to_peer', mode, (_r, e) => {
+                        this._toast(e ? `Audio error: ${e.message}` : `Playing PC audio on ${dev.device_name}`);
+                        this._refreshSnapshot();
+                    });
+                }),
+            }));
+
+            if (dev.kind !== 'phone') {
+                actionsFlow.append(new Gtk.FlowBoxChild({
+                    can_focus: false,
+                    child: makeActionButton('mouse', 'Mouse & KB', () => {
+                        const edge = this._settings?.uc_edge || 'top';
+                        this._proxy?.StartDeskflowRemote(dev.device_id, edge, ([msg], e) => {
+                            this._toast(e ? `Deskflow error: ${e.message}` : msg);
+                            this._refreshSnapshot();
+                        });
+                    }),
+                }));
+            }
+
+            actionsFlow.append(new Gtk.FlowBoxChild({
+                can_focus: false,
+                child: makeActionButton('camera', dev.kind === 'phone' ? '4K Cam' : 'Webcam', () => {
+                    this._proxy?.ControlCameraRemote(dev.device_id, 'start', 'rear_wide', false, true, (_r, e) => {
+                        this._toast(e ? `Camera error: ${e.message}` : `Camera started from ${dev.device_name}`);
+                        this._refreshSnapshot();
+                    });
+                }),
+            }));
+
+            actionsFlow.append(new Gtk.FlowBoxChild({
+                can_focus: false,
+                child: makeActionButton('bell', 'Ring', () => {
+                    this._proxy?.RingDeviceRemote(dev.device_id, () => this._toast(`Ringing ${dev.device_name}`));
+                }),
+            }));
+
+            card.append(actionsFlow);
+        } else {
+            const offlineHint = new Gtk.Label({
+                label: 'Open Weave on this device on the same network to reconnect automatically.',
+                xalign: 0,
+                wrap: true,
+                margin_top: 4,
+                vexpand: true,
+                valign: Gtk.Align.END,
+                css_classes: ['weave-subtle'],
+            });
+            card.append(offlineHint);
+        }
+
+        return new Gtk.FlowBoxChild({can_focus: false, child: card});
+    }
+
+    _renderDeskflowState() {
+        const st = this._deskflowStatus;
+        if (st.active) {
+            const edge = (st.edge || 'top').toUpperCase();
+            this._deskHeroPill.set_label('● Active');
+            this._deskHeroPill.set_css_classes(['weave-pill-green']);
+            this._deskStatusLabel.set_label(
+                st.role === 'server'
+                    ? `Sharing mouse & keyboard with ${st.peer_name} — glide cursor ${edge} across the edge.`
+                    : `Receiving mouse & keyboard from primary PC — glide ${edge} to return.`
+            );
+            this._deskStartBtn.visible = false;
+            this._deskStopBtn.visible = true;
+        } else {
+            this._deskHeroPill.set_label('Ready');
+            this._deskHeroPill.set_css_classes(['weave-pill-muted']);
+            this._deskStatusLabel.set_label(
+                'Choose where your other Linux PC sits relative to this monitor, then click Enable Sharing.'
+            );
+            this._deskStartBtn.visible = true;
+            this._deskStopBtn.visible = false;
+        }
+    }
+
+    _renderMediaState() {
+        // Audio status
+        const a = this._audioStatus;
+        if (a.active) {
+            const modeLbl = a.mode === 'both' ? 'Both Devices' : a.mode === 'virtual_only' ? 'Per-App Sink' : 'Peer Only';
+            this._audioStatusPill.set_label('● Streaming');
+            this._audioStatusPill.set_css_classes(['weave-pill-green']);
+            this._audioStatusSub.set_label(
+                a.direction === 'send_to_peer'
+                    ? `Playing PC audio on ${a.peer_name} (${modeLbl})`
+                    : `Playing live audio from ${a.peer_name} via PipeWire`
+            );
+            this._updatingAudioSlider = true;
+            this._audioVolScale.set_value(a.volume_percent ?? 100);
+            this._updatingAudioSlider = false;
+            this._audioVolBox.visible = true;
+            this._audioStopBtn.visible = true;
+        } else {
+            this._audioStatusPill.set_label('Idle');
+            this._audioStatusPill.set_css_classes(['weave-pill-muted']);
+            this._audioStatusSub.set_label('Stream low-latency PipeWire audio to your phone or other Linux PC.');
+            this._audioVolBox.visible = false;
+            this._audioStopBtn.visible = false;
+        }
+
+        // Camera status
+        const c = this._cameraStatus;
+        if (c.active) {
+            this._camStatusPill.set_label('● Live');
+            this._camStatusPill.set_css_classes(['weave-pill-amber']);
+            this._camStatusSub.set_label(
+                c.direction === 'sending'
+                    ? `Sharing this PC's webcam → ${c.peer_name}`
+                    : `Live feed from ${c.peer_name} active on /dev/video10 (ready in Google Meet, Chrome, OBS)`
+            );
+            this._camStopBtn.visible = true;
+        } else {
+            this._camStatusPill.set_label('Idle');
+            this._camStatusPill.set_css_classes(['weave-pill-muted']);
+            this._camStatusSub.set_label(
+                'Use your phone rear lens or another PC webcam as a native /dev/video10 camera in Google Meet, Chrome, Firefox, Zoom & OBS.'
+            );
+            this._camStopBtn.visible = false;
+        }
+
+        // Populate quick targets for Audio & Camera
+        clearFlowBox(this._audioTargetsBox);
+        clearFlowBox(this._camTargetsBox);
+        const onlinePeers = this._devices.filter(d => d.connected && d.trusted);
+
+        if (onlinePeers.length === 0) {
+            this._audioTargetsBox.append(new Gtk.FlowBoxChild({
+                can_focus: false,
+                child: new Gtk.Label({label: 'No connected devices right now', css_classes: ['weave-subtle']}),
+            }));
+            this._camTargetsBox.append(new Gtk.FlowBoxChild({
+                can_focus: false,
+                child: new Gtk.Label({label: 'No connected devices right now', css_classes: ['weave-subtle']}),
+            }));
+            return;
+        }
+
+        for (const dev of onlinePeers) {
+            const devIcon = dev.kind === 'phone' ? 'phone' : dev.kind === 'desktop' ? 'desktop' : 'laptop';
+            this._audioTargetsBox.append(new Gtk.FlowBoxChild({
+                can_focus: false,
+                child: makeActionButton(devIcon, `Play on ${dev.device_name}`, () => {
+                    const mode = this._settings?.audio_relay_mode || 'exclusive';
+                    this._proxy?.StartAudioRelayModeRemote(dev.device_id, 'send_to_peer', mode, (_r, e) => {
+                        this._toast(e ? `Audio error: ${e.message}` : `Streaming audio to ${dev.device_name}`);
+                        this._refreshSnapshot();
+                    });
+                }),
+            }));
+
+            this._camTargetsBox.append(new Gtk.FlowBoxChild({
+                can_focus: false,
+                child: makeActionButton('camera', `Use ${dev.device_name}`, () => {
+                    this._proxy?.ControlCameraRemote(dev.device_id, 'start', 'rear_wide', false, true, (_r, e) => {
+                        this._toast(e ? `Camera error: ${e.message}` : `Camera started from ${dev.device_name}`);
+                        this._refreshSnapshot();
+                    });
+                }),
+            }));
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Settings Mutators
+    // -----------------------------------------------------------------------
+    _pickDeskflowPeerId() {
+        if (this._settings?.uc_peer_id)
+            return this._settings.uc_peer_id;
+        const pc = this._devices.find(d => d.connected && d.trusted && d.kind !== 'phone');
+        return pc ? pc.device_id : '';
+    }
+
+    _setSelectedEdge(edge, save) {
+        this._updatingEdgeUi = true;
+        for (const [k, btn] of Object.entries(this._edgeButtons)) {
+            if (k === edge)
+                btn.add_css_class('selected-monitor');
+            else
+                btn.remove_css_class('selected-monitor');
+        }
+        const dirWord = edge === 'top' ? 'UP' : edge === 'bottom' ? 'DOWN' : edge === 'left' ? 'LEFT' : 'RIGHT';
+        this._layoutHint.set_label(`Selected: Glide mouse ${dirWord} off this screen to control your other PC (ScrollLock returns immediately).`);
+        this._updatingEdgeUi = false;
+
+        if (save && this._settings && this._proxy) {
+            this._settings.uc_edge = edge;
+            this._proxy.UpdateSettingsRemote(JSON.stringify(this._settings), () => {
+                this._toast(`Monitor placement saved: other PC is ${edge.toUpperCase()}`);
+            });
+        }
+    }
+
+    _selectAudioMode(mode, save) {
+        for (const [k, btn] of Object.entries(this._audioSegButtons)) {
+            if (k === mode)
+                btn.add_css_class('active-seg');
+            else
+                btn.remove_css_class('active-seg');
+        }
+        if (save && !this._loadingSettings && this._settings && this._proxy) {
+            this._settings.audio_relay_mode = mode;
+            this._proxy.UpdateSettingsRemote(JSON.stringify(this._settings), () => {
+                this._toast(`Audio output mode: ${mode}`);
+            });
+        }
     }
 
     _saveFeatureToggle(key, active) {
