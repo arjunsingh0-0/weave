@@ -4,6 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
@@ -21,6 +22,7 @@ use weave_protocol::WeaveMessage;
 pub struct ContinuityCameraBridge {
     video: Mutex<Option<ActivePipe>>,
     audio: Mutex<Option<ActivePipe>>,
+    rx_frames: AtomicU64,
 }
 
 struct ActivePipe {
@@ -33,11 +35,13 @@ impl ContinuityCameraBridge {
         Arc::new(Self {
             video: Mutex::new(None),
             audio: Mutex::new(None),
+            rx_frames: AtomicU64::new(0),
         })
     }
 
     pub async fn start(&self, device_name: &str, include_mic: bool) -> Result<()> {
         self.stop().await;
+        self.rx_frames.store(0, Ordering::Relaxed);
 
         let v4l2_dev = find_weave_v4l2_device().ok_or_else(|| {
             anyhow!(
@@ -46,42 +50,13 @@ impl ContinuityCameraBridge {
         })?;
         let v4l2_path = v4l2_dev.to_string_lossy().to_string();
 
-        // Check if /dev/video10 is already initialized to YUYV (1080p or 4K).
-        // After a cold reboot, v4l2loopback defaults to 640x480 BGR4 which breaks ffmpeg yuyv422!
-        let (out_w, out_h) = match detect_v4l2_yuyv_dimensions(&v4l2_path).await {
-            Some(dims) => dims,
-            None => {
-                info!("initializing {v4l2_path} from cold-boot format → 1920x1080 YUYV");
-                let _ = Command::new("v4l2-ctl")
-                    .args(["-d", &v4l2_path, "-c", "keep_format=0", "-c", "sustain_framerate=0"])
-                    .output()
-                    .await;
-                let _ = Command::new("ffmpeg")
-                    .args([
-                        "-hide_banner",
-                        "-loglevel",
-                        "error",
-                        "-f",
-                        "lavfi",
-                        "-i",
-                        "color=c=black:s=1920x1080:r=30",
-                        "-frames:v",
-                        "2",
-                        "-pix_fmt",
-                        "yuyv422",
-                        "-f",
-                        "v4l2",
-                        &v4l2_path,
-                    ])
-                    .output()
-                    .await;
-                let _ = Command::new("v4l2-ctl")
-                    .args(["-d", &v4l2_path, "-c", "keep_format=1", "-c", "sustain_framerate=1"])
-                    .output()
-                    .await;
-                (1920, 1080)
-            }
-        };
+        // Unlock any stale format so ffmpeg sets clean 1920x1080 YUYV immediately
+        let _ = Command::new("v4l2-ctl")
+            .args(["-d", &v4l2_path, "-c", "keep_format=0", "-c", "sustain_framerate=1"])
+            .output()
+            .await;
+
+        let (out_w, out_h) = (1920u32, 1080u32);
 
         let vf = format!(
             "scale={out_w}:{out_h}:force_original_aspect_ratio=decrease:flags=lanczos,pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2"
@@ -123,7 +98,7 @@ impl ContinuityCameraBridge {
             .spawn()
             .with_context(|| format!("failed to spawn ffmpeg v4l2 camera sink on {v4l2_path}"))?;
 
-        let stdin = child
+        let mut stdin = child
             .stdin
             .take()
             .context("failed to open stdin pipe to ffmpeg")?;
@@ -136,6 +111,39 @@ impl ContinuityCameraBridge {
                     }
                 }
             });
+        }
+
+        // Write 2 black 1280x720 baseline JPEG seed frames immediately so v4l2loopback
+        // (exclusive_caps=1) flips to pure V4L2_CAP_VIDEO_CAPTURE right away for Google Meet / Chrome / Zen!
+        if let Ok(seed_out) = Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=1280x720:r=24",
+                "-frames:v",
+                "2",
+                "-vf",
+                "format=yuvj420p",
+                "-c:v",
+                "mjpeg",
+                "-q:v",
+                "15",
+                "-f",
+                "mjpeg",
+                "pipe:1",
+            ])
+            .output()
+            .await
+        {
+            if seed_out.status.success() && !seed_out.stdout.is_empty() {
+                let _ = stdin.write_all(&seed_out.stdout).await;
+                let _ = stdin.flush().await;
+            }
         }
 
         *self.video.lock().await = Some(ActivePipe { child, stdin });
@@ -173,6 +181,10 @@ impl ContinuityCameraBridge {
 
     pub async fn push_jpeg_frame_b64(&self, jpeg_b64: &str) -> Result<()> {
         let bytes = B64.decode(jpeg_b64).context("invalid base64 JPEG frame")?;
+        let n = self.rx_frames.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 {
+            info!("Continuity Camera receiving live remote frames (frame #1, {} bytes)", bytes.len());
+        }
         let mut guard = self.video.lock().await;
         if let Some(pipe) = guard.as_mut() {
             match tokio::time::timeout(Duration::from_millis(80), pipe.stdin.write_all(&bytes)).await {
@@ -218,33 +230,6 @@ impl ContinuityCameraBridge {
     pub async fn is_active(&self) -> bool {
         self.video.lock().await.is_some()
     }
-}
-
-/// Returns `(width, height)` ONLY if `/dev/video10` is already set to YUYV (`>= 1280x720`).
-/// Returns `None` if `/dev/video10` is still in cold-boot `640x480 BGR4` so we re-initialize it!
-async fn detect_v4l2_yuyv_dimensions(v4l2_path: &str) -> Option<(u32, u32)> {
-    let out = Command::new("v4l2-ctl")
-        .args(["-d", v4l2_path, "--get-fmt-video"])
-        .output()
-        .await
-        .ok()?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    if !stdout.contains("YUYV") {
-        return None;
-    }
-    for line in stdout.lines() {
-        if let Some(rest) = line.split("Width/Height").nth(1) {
-            let cleaned = rest.trim().trim_start_matches(':').trim();
-            if let Some((w_s, h_s)) = cleaned.split_once('/') {
-                if let (Ok(w), Ok(h)) = (w_s.trim().parse::<u32>(), h_s.trim().parse::<u32>()) {
-                    if w >= 1280 && h >= 720 {
-                        return Some((w, h));
-                    }
-                }
-            }
-        }
-    }
-    None
 }
 
 /// Scans `/sys/class/video4linux/video*/name` for our `v4l2loopback` virtual camera.
