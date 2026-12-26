@@ -227,6 +227,18 @@ class WeaveSettingsApp {
         });
         updateGroup.add(this._updateRepoRow);
 
+        this._autoUpdateSwitch = new Adw.SwitchRow({
+            title: 'Automatic Background Updates',
+            subtitle: 'Silently check GitHub Releases every 30 minutes and update automatically',
+            active: true,
+            use_markup: false,
+        });
+        this._autoUpdateSwitch.connect('notify::active', () => {
+            this._saveFeatureToggle('auto_update', this._autoUpdateSwitch.active);
+        });
+        this._switches['auto_update'] = this._autoUpdateSwitch;
+        updateGroup.add(this._autoUpdateSwitch);
+
         const updateActionRow = new Adw.ActionRow({
             title: 'Weave Updater',
             subtitle: 'Checks GitHub Releases and hot-swaps binaries + extensions automatically',

@@ -1,0 +1,102 @@
+package org.weave.android.service
+
+import android.content.Context
+import android.content.Intent
+import android.util.Log
+import androidx.core.content.FileProvider
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+
+data class AndroidUpdateInfo(
+    val latestTag: String,
+    val apkUrl: String,
+    val releaseUrl: String,
+)
+
+/**
+ * Checks GitHub Releases API for new `weave-android.apk` builds and downloads + triggers
+ * Android's native 1-tap package installer without needing USB or a browser!
+ */
+object WeaveUpdater {
+
+    private const val PREFS = "weave_prefs"
+
+    fun checkLatestRelease(context: Context, repoOverride: String? = null): AndroidUpdateInfo? {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val repo = (repoOverride ?: prefs.getString("update_repo", "") ?: "").trim().trim('/')
+        if (repo.isEmpty() || !repo.contains('/')) return null
+
+        val conn = (URL("https://api.github.com/repos/$repo/releases/latest").openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 8000
+            readTimeout = 10000
+            setRequestProperty("Accept", "application/vnd.github+json")
+            setRequestProperty("User-Agent", "Weave-Android-Updater")
+        }
+        return try {
+            if (conn.responseCode != 200) return null
+            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            val json = JSONObject(body)
+            val tag = json.optString("tag_name", "").trim()
+            val htmlUrl = json.optString("html_url", "")
+            val assets = json.optJSONArray("assets") ?: return null
+            var apkUrl: String? = null
+            for (i in 0 until assets.length()) {
+                val a = assets.getJSONObject(i)
+                val name = a.optString("name", "")
+                if (name.endsWith(".apk", ignoreCase = true)) {
+                    apkUrl = a.optString("browser_download_url", "")
+                    break
+                }
+            }
+            if (tag.isEmpty() || apkUrl.isNullOrEmpty()) return null
+            val installedTag = prefs.getString("installed_release_tag", "v0.1.0") ?: "v0.1.0"
+            if (tag == installedTag) return null
+            AndroidUpdateInfo(latestTag = tag, apkUrl = apkUrl, releaseUrl = htmlUrl)
+        } catch (e: Exception) {
+            Log.d("WeaveUpdater", "Update check failed: ${e.message}")
+            null
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    fun downloadAndPromptInstall(context: Context, info: AndroidUpdateInfo): Boolean {
+        return try {
+            val dir = File(context.cacheDir, "updates").apply { mkdirs() }
+            val outFile = File(dir, "weave-update.apk")
+
+            val conn = (URL(info.apkUrl).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = true
+                connectTimeout = 10000
+                readTimeout = 30000
+                setRequestProperty("User-Agent", "Weave-Android-Updater")
+            }
+            conn.inputStream.use { input ->
+                FileOutputStream(outFile).use { output ->
+                    input.copyTo(output, 64 * 1024)
+                }
+            }
+            conn.disconnect()
+
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putString("installed_release_tag", info.latestTag)
+                .apply()
+
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(installIntent)
+            true
+        } catch (e: Exception) {
+            Log.e("WeaveUpdater", "APK download/install failed", e)
+            false
+        }
+    }
+}

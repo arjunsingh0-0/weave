@@ -33,10 +33,16 @@ pub struct WeaveSettings {
     pub audio_relay_mode: String,
     #[serde(default)]
     pub update_repo: Option<String>,
+    #[serde(default = "default_true")]
+    pub auto_update: bool,
 }
 
 fn default_audio_mode() -> String {
     "exclusive".to_string()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for WeaveSettings {
@@ -58,6 +64,7 @@ impl Default for WeaveSettings {
             mesh_account_key: None,
             audio_relay_mode: default_audio_mode(),
             update_repo: None,
+            auto_update: true,
         }
     }
 }

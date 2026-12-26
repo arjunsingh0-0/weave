@@ -55,9 +55,22 @@ install -m 755 "$ROOT_DIR/integrations/dolphin/weave-airdrop.desktop" \
 install -m 755 "$ROOT_DIR/packaging/setup-camera-module.sh" \
   "$STAGE/data/usr/share/weave/setup-camera-module.sh"
 
-sed 's|%h/.local/bin/weaved|/usr/bin/weaved|g' \
-  "$ROOT_DIR/integrations/systemd/weaved.service" \
-  > "$STAGE/data/usr/lib/systemd/user/weaved.service"
+cat > "$STAGE/data/usr/lib/systemd/user/weaved.service" <<'EOF'
+[Unit]
+Description=Weave — Seamless Linux (KDE & GNOME) & Phone Continuity Daemon
+After=graphical-session.target network-online.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/bin/sh -c 'if [ -x "$HOME/.local/bin/weaved" ]; then exec "$HOME/.local/bin/weaved"; else exec /usr/bin/weaved; fi'
+Restart=on-failure
+RestartSec=2
+Environment=RUST_LOG=weave_daemon=info
+
+[Install]
+WantedBy=graphical-session.target
+EOF
 chmod 644 "$STAGE/data/usr/lib/systemd/user/weaved.service"
 
 cat > "$STAGE/control/control" <<EOF

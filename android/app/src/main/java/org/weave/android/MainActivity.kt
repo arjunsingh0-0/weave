@@ -218,6 +218,7 @@ private fun WeaveRootApp(
     val statusMsg by WeaveService.statusFlow.collectAsState()
     val cameraState by WeaveService.cameraStateFlow.collectAsState()
     val audioRelayState by WeaveService.audioRelayStateFlow.collectAsState()
+    val updateInfo by WeaveService.updateAvailableFlow.collectAsState()
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -259,6 +260,7 @@ private fun WeaveRootApp(
                 peers = peers,
                 statusMsg = statusMsg,
                 audioRelayState = audioRelayState,
+                updateTag = updateInfo?.latestTag,
                 onSendFile = { onPickFileForPeer(it, "*/*") },
                 onOpenCameraTab = { peerId ->
                     WeaveService.instance?.startCameraForPeer(peerId)
@@ -296,6 +298,7 @@ private fun MeshTab(
     peers: List<PeerUiState>,
     statusMsg: String?,
     audioRelayState: AudioRelayUiState,
+    updateTag: String?,
     onSendFile: (String) -> Unit,
     onOpenCameraTab: (String) -> Unit,
     onPushClipboard: () -> Unit,
@@ -389,6 +392,37 @@ private fun MeshTab(
                             Spacer(Modifier.width(6.dp))
                             Text("Direct P2P")
                         }
+                    }
+                }
+            }
+        }
+
+        if (updateTag != null) {
+            item {
+                Card(
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF1E3A5F)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Weave $updateTag Available", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                            Text(
+                                "Tap to download & install directly from GitHub",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFFCBD5E1),
+                            )
+                        }
+                        Button(
+                            onClick = { WeaveService.instance?.installAvailableUpdate() },
+                            shape = RoundedCornerShape(12.dp),
+                        ) { Text("Update") }
                     }
                 }
             }
@@ -1091,14 +1125,12 @@ private fun SetupTab(
                     Button(
                         enabled = repoSlug.trim().contains("/"),
                         onClick = {
-                            val slug = repoSlug.trim().trim('/')
-                            val url = "https://github.com/$slug/releases/latest"
-                            ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                            WeaveService.instance?.checkUpdateNow(repoSlug.trim())
                         },
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text("Check & Download Latest APK")
+                        Text("Check for Updates Now")
                     }
                 }
             }

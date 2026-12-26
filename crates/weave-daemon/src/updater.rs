@@ -1,8 +1,11 @@
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::Arc;
 use tokio::process::Command;
-use tracing::info;
+use tracing::{debug, info, warn};
+
+use crate::state::WeaveCore;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -10,6 +13,7 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub struct UpdateCheckResult {
     pub current_version: String,
     pub latest_version: String,
+    pub latest_tag: String,
     pub update_available: bool,
     pub release_url: String,
     pub download_url: Option<String>,
@@ -32,8 +36,29 @@ struct GhRelease {
     assets: Vec<GhAsset>,
 }
 
+fn installed_tag_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("weave").join("installed_release_tag"))
+}
+
+fn read_installed_tag() -> Option<String> {
+    let p = installed_tag_path()?;
+    std::fs::read_to_string(p)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn write_installed_tag(tag: &str) {
+    if let Some(p) = installed_tag_path() {
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(p, tag);
+    }
+}
+
 /// Checks GitHub Releases API (`https://api.github.com/repos/<repo>/releases/latest`)
-/// using system `curl` (zero extra TLS dependency bloat, portable across Arch/CachyOS & Ubuntu).
+/// using system `curl` (zero extra TLS dependency bloat, portable across CachyOS & Ubuntu).
 pub async fn check_github_update(repo: &str) -> Result<UpdateCheckResult> {
     let repo = repo.trim().trim_matches('/');
     if repo.is_empty() || !repo.contains('/') {
@@ -63,8 +88,15 @@ pub async fn check_github_update(repo: &str) -> Result<UpdateCheckResult> {
 
     let rel: GhRelease = serde_json::from_slice(&out.stdout)
         .context("failed to parse GitHub release JSON")?;
-    let latest = rel.tag_name.trim_start_matches('v').to_string();
-    let update_available = is_newer_version(&latest, CURRENT_VERSION);
+    let latest_tag = rel.tag_name.clone();
+    let latest = latest_tag.trim_start_matches('v').to_string();
+    let last_installed = read_installed_tag();
+
+    let update_available = if let Some(ref prev) = last_installed {
+        prev != &latest_tag && is_newer_version(&latest, prev.trim_start_matches('v'))
+    } else {
+        is_newer_version(&latest, CURRENT_VERSION)
+    };
 
     let arch = std::env::consts::ARCH;
     let download_url = rel
@@ -75,8 +107,13 @@ pub async fn check_github_update(repo: &str) -> Result<UpdateCheckResult> {
         .map(|a| a.browser_download_url.clone());
 
     Ok(UpdateCheckResult {
-        current_version: CURRENT_VERSION.to_string(),
+        current_version: last_installed
+            .as_deref()
+            .map(|t| t.trim_start_matches('v'))
+            .unwrap_or(CURRENT_VERSION)
+            .to_string(),
         latest_version: latest,
+        latest_tag,
         update_available,
         release_url: rel.html_url,
         download_url,
@@ -85,13 +122,14 @@ pub async fn check_github_update(repo: &str) -> Result<UpdateCheckResult> {
 }
 
 /// Downloads the latest Linux tarball release from GitHub, hot-swaps `~/.local/bin/{weaved,weave,weave-settings,weave-control}`
-/// plus KDE Plasma 6 Plasmoid & GNOME Shell extension, and schedules a clean `systemctl --user restart weaved`!
+/// plus KDE Plasma 6 Plasmoid & GNOME Shell extension, updates the user systemd unit (so even Ubuntu `.deb`
+/// installs switch seamlessly to the user-space updated binary with zero `sudo`!), and restarts `weaved`.
 pub async fn apply_linux_update(repo: &str) -> Result<String> {
     let info = check_github_update(repo).await?;
     let Some(dl_url) = info.download_url else {
         return Err(anyhow!(
-            "release v{} has no Linux `.tar.gz` asset yet — see {}",
-            info.latest_version,
+            "release {} has no Linux `.tar.gz` asset yet — see {}",
+            info.latest_tag,
             info.release_url
         ));
     };
@@ -100,7 +138,7 @@ pub async fn apply_linux_update(repo: &str) -> Result<String> {
     tokio::fs::create_dir_all(&tmp_dir).await?;
     let tarball = tmp_dir.join("weave-release.tar.gz");
 
-    info!("downloading Weave v{} from {dl_url}...", info.latest_version);
+    info!("downloading Weave {} from {dl_url}...", info.latest_tag);
     let status = Command::new("curl")
         .args(["-fsSL", "-o", &tarball.to_string_lossy(), &dl_url])
         .status()
@@ -145,7 +183,7 @@ pub async fn apply_linux_update(repo: &str) -> Result<String> {
         }
     }
 
-    // Update GNOME Shell extension if present in release archive
+    // Update GNOME Shell extension if present
     let ext_src = extract_dir.join("gnome-extension/weave@weave.local");
     if ext_src.is_dir() {
         let ext_dst = home.join(".local/share/gnome-shell/extensions/weave@weave.local");
@@ -161,11 +199,37 @@ pub async fn apply_linux_update(repo: &str) -> Result<String> {
             .await;
     }
 
+    // Ensure user-level systemd service override points to ~/.local/bin/weaved
+    // (critical on Ubuntu `.deb` installs so future auto-updates run with zero sudo!)
+    if let Some(cfg_dir) = dirs::config_dir() {
+        let unit_dir = cfg_dir.join("systemd/user");
+        let _ = tokio::fs::create_dir_all(&unit_dir).await;
+        let unit_path = unit_dir.join("weaved.service");
+        let unit_content = "[Unit]\n\
+            Description=Weave — Seamless Linux (KDE & GNOME) & Phone Continuity Daemon\n\
+            After=graphical-session.target network-online.target\n\
+            PartOf=graphical-session.target\n\n\
+            [Service]\n\
+            Type=simple\n\
+            ExecStart=%h/.local/bin/weaved\n\
+            Restart=on-failure\n\
+            RestartSec=2\n\
+            Environment=RUST_LOG=weave_daemon=info\n\n\
+            [Install]\n\
+            WantedBy=graphical-session.target\n";
+        let _ = tokio::fs::write(&unit_path, unit_content).await;
+    }
+
+    write_installed_tag(&info.latest_tag);
     let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
 
-    // Trigger clean background daemon restart 1 second later so D-Bus caller receives the OK reply first!
+    // Trigger clean background reload + restart 1 second later so D-Bus caller receives the OK reply first
     tokio::spawn(async {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let _ = Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .status()
+            .await;
         let _ = Command::new("systemctl")
             .args(["--user", "restart", "weaved"])
             .status()
@@ -173,9 +237,46 @@ pub async fn apply_linux_update(repo: &str) -> Result<String> {
     });
 
     Ok(format!(
-        "Updated Weave to v{} — restarting weaved cleanly!",
-        info.latest_version
+        "Updated Weave to {} — restarting weaved cleanly!",
+        info.latest_tag
     ))
+}
+
+/// Spawns a silent background auto-update loop: checks GitHub Releases 20s after boot and every
+/// 30 minutes thereafter. When `settings.auto_update` is true and `settings.update_repo` is set,
+/// automatically downloads & applies new releases and restarts `weaved` seamlessly!
+pub fn spawn_auto_update_loop(core: Arc<WeaveCore>) {
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        loop {
+            let settings = core.get_settings().await;
+            if settings.auto_update {
+                if let Some(repo) = settings.update_repo.as_deref() {
+                    if !repo.trim().is_empty() && repo.contains('/') {
+                        match check_github_update(repo).await {
+                            Ok(info) if info.update_available && info.download_url.is_some() => {
+                                info!(
+                                    "auto-update found new Weave release {} (current {}); applying automatically...",
+                                    info.latest_tag, info.current_version
+                                );
+                                match apply_linux_update(repo).await {
+                                    Ok(msg) => info!("{msg}"),
+                                    Err(e) => warn!("background auto-update failed: {e}"),
+                                }
+                            }
+                            Ok(info) => {
+                                debug!("Weave is up to date (v{})", info.current_version);
+                            }
+                            Err(e) => {
+                                debug!("background update check skipped: {e}");
+                            }
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(30 * 60)).await;
+        }
+    });
 }
 
 async fn copy_dir_files(src: &PathBuf, dst: &PathBuf) {
@@ -193,7 +294,13 @@ async fn copy_dir_files(src: &PathBuf, dst: &PathBuf) {
 fn is_newer_version(latest: &str, current: &str) -> bool {
     let parse = |v: &str| -> Vec<u64> {
         v.split('.')
-            .map(|s| s.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0))
+            .map(|s| {
+                s.chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect::<String>()
+                    .parse()
+                    .unwrap_or(0)
+            })
             .collect()
     };
     parse(latest) > parse(current)

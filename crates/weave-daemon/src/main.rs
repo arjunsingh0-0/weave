@@ -94,6 +94,7 @@ async fn main() -> Result<()> {
     // Start native KDE Plasma 6 / non-GNOME bridge (Klipper clipboard + interactive Plasma notifications)
     if !args.no_dbus {
         weave_daemon::desktop_bridge::spawn_desktop_bridge(Arc::clone(&core));
+        weave_daemon::updater::spawn_auto_update_loop(Arc::clone(&core));
     }
 
     // Start UDP LAN zero-config discovery

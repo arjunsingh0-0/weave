@@ -159,6 +159,47 @@ class WeaveService : Service() {
         startForeground(101, buildForegroundNotification())
         startTcpServer()
         startDiscoveryLoop()
+        startAutoUpdateCheckLoop()
+    }
+
+    private fun startAutoUpdateCheckLoop() {
+        scope.launch {
+            delay(15_000)
+            while (true) {
+                runCatching {
+                    val info = WeaveUpdater.checkLatestRelease(applicationContext)
+                    _updateAvailableFlow.value = info
+                }
+                delay(6 * 60 * 60 * 1000L) // check every 6 hours automatically
+            }
+        }
+    }
+
+    fun checkUpdateNow(repoOverride: String? = null) {
+        scope.launch {
+            _statusFlow.value = "Checking GitHub Releases…"
+            val info = WeaveUpdater.checkLatestRelease(applicationContext, repoOverride)
+            _updateAvailableFlow.value = info
+            _statusFlow.value = if (info != null) {
+                "Update ${info.latestTag} ready — tap Install Update!"
+            } else {
+                "Weave Android is up to date"
+            }
+        }
+    }
+
+    fun installAvailableUpdate() {
+        val info = _updateAvailableFlow.value ?: return
+        scope.launch {
+            _statusFlow.value = "Downloading Weave ${info.latestTag} APK…"
+            val ok = WeaveUpdater.downloadAndPromptInstall(applicationContext, info)
+            if (ok) {
+                _updateAvailableFlow.value = null
+                _statusFlow.value = "Opening Android installer for ${info.latestTag}…"
+            } else {
+                _statusFlow.value = "Failed to download APK update"
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
@@ -1268,6 +1309,9 @@ class WeaveService : Service() {
 
         private val _audioRelayStateFlow = MutableStateFlow(AudioRelayUiState())
         val audioRelayStateFlow: StateFlow<AudioRelayUiState> = _audioRelayStateFlow
+
+        private val _updateAvailableFlow = MutableStateFlow<AndroidUpdateInfo?>(null)
+        val updateAvailableFlow: StateFlow<AndroidUpdateInfo?> = _updateAvailableFlow
 
         fun ensureStarted(context: Context) {
             if (instance == null) {
