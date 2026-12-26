@@ -1192,7 +1192,7 @@ private fun SetupTab(
                     )
                     Button(
                         onClick = {
-                            WeaveService.instance?.updateMeshAccountKey(passphrase.trim())
+                            WeaveService.instance?.setMeshAccountKey(passphrase.trim())
                             savedPass = passphrase.trim().isNotEmpty()
                             Toast.makeText(ctx, if (savedPass) "Weave Mesh Passphrase saved" else "Passphrase cleared", Toast.LENGTH_SHORT).show()
                         },
