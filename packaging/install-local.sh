@@ -14,13 +14,18 @@ install -m 755 "$ROOT_DIR/apps/weave-settings/weave-settings" "$HOME/.local/bin/
 install -m 755 "$ROOT_DIR/apps/weave-control/weave-control" "$HOME/.local/bin/weave-control"
 
 echo "▶ Installing desktop entry & Tri-Mesh Knot icons..."
-mkdir -p "$HOME/.local/share/applications" "$HOME/.local/share/icons/hicolor/scalable/apps"
-install -m 644 "$ROOT_DIR/apps/weave-settings/org.weave.Settings.desktop" \
-  "$HOME/.local/share/applications/org.weave.Settings.desktop"
+mkdir -p "$HOME/.local/share/applications" "$HOME/.local/share/icons/hicolor/scalable/apps" "$HOME/.local/share/pixmaps"
 install -m 644 "$ROOT_DIR/assets/icons/org.weave.svg" \
   "$HOME/.local/share/icons/hicolor/scalable/apps/org.weave.svg"
 install -m 644 "$ROOT_DIR/assets/icons/org.weave-symbolic.svg" \
   "$HOME/.local/share/icons/hicolor/scalable/apps/org.weave-symbolic.svg"
+install -m 644 "$ROOT_DIR/assets/icons/org.weave.svg" \
+  "$HOME/.local/share/pixmaps/org.weave.svg"
+sed "s|^Icon=org.weave$|Icon=$HOME/.local/share/icons/hicolor/scalable/apps/org.weave.svg|" \
+  "$ROOT_DIR/apps/weave-settings/org.weave.Settings.desktop" \
+  > "$HOME/.local/share/applications/org.weave.Settings.desktop"
+command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$HOME/.local/share/applications" || true
+command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 || true
 
 echo "▶ Installing systemd user service..."
 mkdir -p "$HOME/.config/systemd/user"

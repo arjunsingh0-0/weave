@@ -17,11 +17,31 @@ use zbus::zvariant::{ObjectPath, OwnedFd, OwnedObjectPath, OwnedValue, Value};
 
 const PORTAL_BUS: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
+const PORTAL_REG_IFACE: &str = "org.freedesktop.portal.Registry";
 const PORTAL_RD_IFACE: &str = "org.freedesktop.portal.RemoteDesktop";
 const PORTAL_SC_IFACE: &str = "org.freedesktop.portal.ScreenCast";
 const PORTAL_IC_IFACE: &str = "org.freedesktop.portal.InputCapture";
 const PORTAL_REQ_IFACE: &str = "org.freedesktop.portal.Request";
 const PORTAL_SESSION_IFACE: &str = "org.freedesktop.portal.Session";
+
+/// Registers our `.desktop` app ID (`org.weave.Settings`) with `xdg-desktop-portal` so KDE & GNOME
+/// identify us as "Weave" (with our Tri-Mesh Knot icon) instead of "An unidentifiable application",
+/// enabling persistent permission storage!
+async fn register_portal_app_id(conn: &Connection) {
+    if let Ok(builder) = zbus::proxy::Builder::<zbus::Proxy<'static>>::new(conn)
+        .destination(PORTAL_BUS)
+        .and_then(|b| b.path(PORTAL_PATH))
+        .and_then(|b| b.interface(PORTAL_REG_IFACE))
+        .map(|b| b.cache_properties(CacheProperties::No))
+    {
+        if let Ok(reg) = builder.build().await {
+            let empty: HashMap<&str, Value<'_>> = HashMap::new();
+            let _ = reg
+                .call_method("Register", &("org.weave.Settings", empty))
+                .await;
+        }
+    }
+}
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 struct PortalTokens {
@@ -302,6 +322,7 @@ impl UniversalControlEngine {
         let conn = Connection::session()
             .await
             .context("failed to connect to session D-Bus for InputCapture portal")?;
+        register_portal_app_id(&conn).await;
         let proxy: zbus::Proxy<'static> = zbus::proxy::Builder::<zbus::Proxy<'static>>::new(&conn)
             .destination(PORTAL_BUS)?
             .path(PORTAL_PATH)?
@@ -656,6 +677,7 @@ impl UniversalControlEngine {
         let conn = Connection::session()
             .await
             .context("failed to connect to session D-Bus for RemoteDesktop portal")?;
+        register_portal_app_id(&conn).await;
         let rd_proxy: zbus::Proxy<'static> = zbus::proxy::Builder::<zbus::Proxy<'static>>::new(&conn)
             .destination(PORTAL_BUS)?
             .path(PORTAL_PATH)?
@@ -700,8 +722,10 @@ impl UniversalControlEngine {
             return Err(anyhow!("RemoteDesktop SelectDevices failed (code {code2})"));
         }
 
-        // 2b. Optional ScreenCast.SelectSources on the SAME session to unlock exact-pixel
-        // `NotifyPointerMotionAbsolute` + true Wayland monitor dimensions (eliminates cursor drift!)
+        // 2b. Attach ScreenCast.SelectSources on the SAME RemoteDesktop session so GNOME & KDE
+        // return `streams: [(stream_id, {size: (w, h)})]` and unlock exact-pixel
+        // `NotifyPointerMotionAbsolute` (NOTE: per xdg-desktop-portal spec, DO NOT pass
+        // persist_mode / restore_token twice on SelectSources when SelectDevices already set them!)
         let mut screencast_attached = false;
         if let Ok(sc_proxy) = zbus::proxy::Builder::<zbus::Proxy<'static>>::new(&conn)
             .destination(PORTAL_BUS)
@@ -717,10 +741,6 @@ impl UniversalControlEngine {
                     sc_opts.insert("types", Value::from(1u32)); // MONITOR
                     sc_opts.insert("multiple", Value::from(false));
                     sc_opts.insert("cursor_mode", Value::from(2u32)); // Embedded
-                    sc_opts.insert("persist_mode", Value::from(2u32));
-                    if let Some(ref rt) = tokens.remote_desktop {
-                        sc_opts.insert("restore_token", Value::from(rt.as_str()));
-                    }
                     if sc_proxy
                         .call::<_, _, OwnedObjectPath>(
                             "SelectSources",
@@ -839,13 +859,34 @@ impl UniversalControlEngine {
                             }
                         }
                         // Warp the REAL Wayland cursor to the exact physical entry coordinate!
+                        // Even if the desktop's own mouse was left at the very top of the monitor,
+                        // this synchronizes the real visible cursor right to the shared edge!
+                        let empty: HashMap<&str, Value<'_>> = HashMap::new();
                         if let Some(sid) = abs_stream_id {
-                            let empty: HashMap<&str, Value<'_>> = HashMap::new();
                             let _ = tokio::time::timeout(
                                 Duration::from_millis(200),
                                 rd_proxy.call_method(
                                     "NotifyPointerMotionAbsolute",
                                     &(sp.clone(), empty, sid, cx, cy),
+                                ),
+                            )
+                            .await;
+                        } else {
+                            // Relative fallback physical edge-sync: slam cursor to exact corner,
+                            // then place it at (cx, cy) so it NEVER gets stuck at top of screen!
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(200),
+                                rd_proxy.call_method(
+                                    "NotifyPointerMotion",
+                                    &(sp.clone(), empty.clone(), -(sw * 2.0), -(sh * 2.0)),
+                                ),
+                            )
+                            .await;
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(200),
+                                rd_proxy.call_method(
+                                    "NotifyPointerMotion",
+                                    &(sp.clone(), empty, cx, cy),
                                 ),
                             )
                             .await;

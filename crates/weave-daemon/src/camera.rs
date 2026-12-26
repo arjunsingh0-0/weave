@@ -196,7 +196,7 @@ impl ContinuityCameraBridge {
                 "-use_wallclock_as_timestamps",
                 "1",
                 "-probesize",
-                "32768",
+                "8192",
                 "-analyzeduration",
                 "0",
                 "-f",
@@ -471,6 +471,9 @@ impl ContinuityCameraBridge {
 }
 
 async fn generate_standby_seed_jpeg() -> Option<Vec<u8>> {
+    // Emit 8 crisp frames (~48KB > probesize 8192) using valid 0xRRGGBB lavfi syntax so ffmpeg
+    // ALWAYS completes probe immediately, opens /dev/video10 & /dev/video11 for output, and flips
+    // v4l2loopback (exclusive_caps=1) into Video Capture right away for Google Meet / Chrome / OBS!
     let seed_out = Command::new("ffmpeg")
         .args([
             "-nostdin",
@@ -480,15 +483,15 @@ async fn generate_standby_seed_jpeg() -> Option<Vec<u8>> {
             "-f",
             "lavfi",
             "-i",
-            "color=c=#131315:s=1280x720:r=24",
+            "color=c=0x131315:s=1280x720:r=24",
             "-frames:v",
-            "2",
+            "8",
             "-vf",
             "format=yuvj420p",
             "-c:v",
             "mjpeg",
             "-q:v",
-            "15",
+            "5",
             "-f",
             "mjpeg",
             "pipe:1",

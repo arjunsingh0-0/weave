@@ -199,17 +199,34 @@ pub async fn apply_linux_update(repo: &str) -> Result<String> {
             .await;
     }
 
-    // Update Weave Tri-Mesh Knot scalable icons + desktop launcher entry
+    // Update Weave Tri-Mesh Knot scalable icons + desktop launcher entry (with absolute Icon= path
+    // so KDE Kickoff & GNOME App Grid ALWAYS render the Tri-Mesh Knot logo without cache misses!)
     let icons_src = extract_dir.join("icons");
+    let installed_icon_path = home.join(".local/share/icons/hicolor/scalable/apps/org.weave.svg");
     if icons_src.is_dir() {
         let icon_dst = home.join(".local/share/icons/hicolor/scalable/apps");
         copy_dir_files(&icons_src, &icon_dst).await;
+        let pix_dst = home.join(".local/share/pixmaps");
+        copy_dir_files(&icons_src, &pix_dst).await;
     }
     let desktop_src = extract_dir.join("applications/org.weave.Settings.desktop");
     if desktop_src.is_file() {
         let apps_dir = home.join(".local/share/applications");
         let _ = tokio::fs::create_dir_all(&apps_dir).await;
-        let _ = tokio::fs::copy(&desktop_src, apps_dir.join("org.weave.Settings.desktop")).await;
+        if let Ok(mut content) = tokio::fs::read_to_string(&desktop_src).await {
+            if installed_icon_path.is_file() {
+                content = content.replace(
+                    "Icon=org.weave",
+                    &format!("Icon={}", installed_icon_path.display()),
+                );
+            }
+            let _ = tokio::fs::write(apps_dir.join("org.weave.Settings.desktop"), content).await;
+        }
+        let _ = Command::new("update-desktop-database")
+            .arg(&apps_dir)
+            .status()
+            .await;
+        let _ = Command::new("kbuildsycoca6").status().await;
     }
     let cam_script_src = extract_dir.join("scripts/setup-camera-module.sh");
     if cam_script_src.is_file() {
