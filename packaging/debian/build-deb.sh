@@ -62,6 +62,8 @@ install -m 755 "$ROOT_DIR/integrations/dolphin/weave-airdrop.desktop" \
 
 install -m 755 "$ROOT_DIR/packaging/setup-camera-module.sh" \
   "$STAGE/data/usr/share/weave/setup-camera-module.sh"
+install -m 755 "$ROOT_DIR/packaging/setup-login-control.sh" \
+  "$STAGE/data/usr/share/weave/setup-login-control.sh"
 
 cat > "$STAGE/data/usr/lib/systemd/user/weaved.service" <<'EOF'
 [Unit]

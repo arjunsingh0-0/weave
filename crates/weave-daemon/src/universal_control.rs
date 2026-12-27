@@ -656,8 +656,11 @@ impl UniversalControlEngine {
         }
     }
 
-    /// Start **Client Mode** on this PC (`org.freedesktop.portal.RemoteDesktop`) with ONE cached
-    /// `Proxy` (`CacheProperties::No`) and a dedicated non-blocking coalescing injector worker!
+    /// Start **Client Mode** on this PC.
+    ///
+    /// Fast path: tries kernel `/dev/uinput` first (ZERO Wayland portal "Allow" dialogs! Works on
+    /// SDDM/GDM login screens, lock screens, KDE Plasma 6, and GNOME Wayland!).
+    /// Fallback: `org.freedesktop.portal.RemoteDesktop` + `ScreenCast` with persistent `restore_token`.
     pub async fn start_client(
         &self,
         server_peer_id: String,
@@ -673,6 +676,156 @@ impl UniversalControlEngine {
             }
         }
         self.stop_client().await;
+
+        let norm_edge = if return_edge.is_empty() {
+            "bottom".to_string()
+        } else {
+            return_edge.clone()
+        };
+
+        // Fast path: Kernel `/dev/uinput` (works on login screen, lock screen & desktop with zero popups!)
+        if let Ok(mut uinput) = crate::uinput_injector::UinputInjector::try_new() {
+            let (sw, sh) = detect_primary_screen_size().await;
+            info!("Deskflow /dev/uinput client ready ({sw:.0}x{sh:.0}, return_edge={norm_edge}, zero portal popups)");
+
+            let in_control = Arc::new(AtomicBool::new(false));
+            let (cmd_tx, mut cmd_rx) = mpsc::channel::<ClientCmd>(64);
+            let worker_in_ctrl = Arc::clone(&in_control);
+            let worker_edge = norm_edge.clone();
+
+            let worker_task = tokio::spawn(async move {
+                let mut cur_edge = worker_edge;
+                let mut cx = sw / 2.0;
+                let mut cy = sh / 2.0;
+                let mut edge_overshoot: f64 = 0.0;
+
+                while let Some(first_cmd) = cmd_rx.recv().await {
+                    match first_cmd {
+                        ClientCmd::Shutdown => {
+                            uinput.release_all();
+                            break;
+                        }
+                        ClientCmd::ReleaseAllInputs => {
+                            worker_in_ctrl.store(false, Ordering::SeqCst);
+                            edge_overshoot = 0.0;
+                            uinput.release_all();
+                        }
+                        ClientCmd::Enter { edge, pos_norm } => {
+                            if !edge.is_empty() {
+                                cur_edge = edge;
+                            }
+                            let norm = pos_norm.clamp(0.05, 0.95);
+                            edge_overshoot = 0.0;
+                            match cur_edge.as_str() {
+                                "top" => { cx = norm * sw; cy = 12.0; }
+                                "bottom" => { cx = norm * sw; cy = sh - 12.0; }
+                                "left" => { cx = 12.0; cy = norm * sh; }
+                                "right" => { cx = sw - 12.0; cy = norm * sh; }
+                                _ => { cx = sw / 2.0; cy = sh / 2.0; }
+                            }
+                            uinput.warp_via_corner(sw, sh, cx, cy);
+                            worker_in_ctrl.store(true, Ordering::SeqCst);
+                            let _ = leave_tx.try_send(WeaveMessage::UniversalControl {
+                                action: "enter_ack".into(),
+                                message: String::new(),
+                                edge: cur_edge.clone(),
+                                pos_norm: norm,
+                            });
+                        }
+                        ClientCmd::Event { kind, mut dx, mut dy, code, state } => {
+                            if !worker_in_ctrl.load(Ordering::Relaxed) && kind == "motion" {
+                                continue;
+                            }
+                            match kind.as_str() {
+                                "motion" => {
+                                    let mut deferred: Option<ClientCmd> = None;
+                                    while let Ok(next) = cmd_rx.try_recv() {
+                                        match next {
+                                            ClientCmd::Event { kind: ref k, dx: ndx, dy: ndy, .. } if k == "motion" => {
+                                                dx += ndx;
+                                                dy += ndy;
+                                            }
+                                            other => {
+                                                deferred = Some(other);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    let raw_x = cx + dx;
+                                    let raw_y = cy + dy;
+                                    cx = raw_x.clamp(0.0, (sw - 1.0).max(1.0));
+                                    cy = raw_y.clamp(0.0, (sh - 1.0).max(1.0));
+                                    uinput.move_rel(dx, dy);
+
+                                    if worker_in_ctrl.load(Ordering::Relaxed) {
+                                        let past = match cur_edge.as_str() {
+                                            "bottom" => if raw_y > sh - 1.0 && dy > 0.0 { raw_y - (sh - 1.0) } else { 0.0 },
+                                            "top" => if raw_y < 0.0 && dy < 0.0 { -raw_y } else { 0.0 },
+                                            "left" => if raw_x < 0.0 && dx < 0.0 { -raw_x } else { 0.0 },
+                                            "right" => if raw_x > sw - 1.0 && dx > 0.0 { raw_x - (sw - 1.0) } else { 0.0 },
+                                            _ => 0.0,
+                                        };
+                                        if past > 0.0 {
+                                            edge_overshoot += past;
+                                        } else {
+                                            edge_overshoot = 0.0;
+                                        }
+                                        if edge_overshoot >= 36.0 {
+                                            edge_overshoot = 0.0;
+                                            worker_in_ctrl.store(false, Ordering::SeqCst);
+                                            uinput.release_all();
+                                            let pos_norm = match cur_edge.as_str() {
+                                                "top" | "bottom" => (cx / sw).clamp(0.05, 0.95),
+                                                _ => (cy / sh).clamp(0.05, 0.95),
+                                            };
+                                            let _ = leave_tx.try_send(WeaveMessage::UniversalControl {
+                                                action: "leave".into(),
+                                                message: String::new(),
+                                                edge: cur_edge.clone(),
+                                                pos_norm,
+                                            });
+                                        }
+                                    }
+
+                                    if let Some(def) = deferred {
+                                        match def {
+                                            ClientCmd::Event { kind: k, dx: ddx, dy: ddy, code: c, state: s } => match k.as_str() {
+                                                "button" => uinput.button(c, s),
+                                                "scroll" => uinput.scroll(ddx, ddy),
+                                                "key" => uinput.key(c, s),
+                                                _ => {}
+                                            },
+                                            ClientCmd::ReleaseAllInputs => {
+                                                worker_in_ctrl.store(false, Ordering::SeqCst);
+                                                uinput.release_all();
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                "button" => uinput.button(code, state),
+                                "scroll" => uinput.scroll(dx, dy),
+                                "key" => uinput.key(code, state),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                uinput.release_all();
+                info!("Deskflow /dev/uinput client stopped cleanly");
+            });
+
+            *self.client.lock().await = Some(ActiveRemoteClient {
+                server_peer_id,
+                return_edge: norm_edge,
+                in_control,
+                cmd_tx,
+                worker_task,
+            });
+            return Ok(());
+        }
+
+        // Portal fallback when `/dev/uinput` is not writable by current user:
 
         let conn = Connection::session()
             .await
@@ -1093,6 +1246,16 @@ impl UniversalControlEngine {
         self.stop_client().await;
     }
 
+    /// Returns `Some(edge)` if this PC is currently running Deskflow Server targeting `peer_id`.
+    /// Used to automatically re-arm a peer right when it boots to SDDM/GDM or logs into desktop!
+    pub async fn active_server_edge_for(&self, peer_id: &str) -> Option<String> {
+        let guard = self.server.lock().await;
+        guard
+            .as_ref()
+            .filter(|s| s.peer_id == peer_id)
+            .map(|s| s.edge.clone())
+    }
+
     pub async fn status_json(&self) -> String {
         if let Some(srv) = self.server.lock().await.as_ref() {
             return serde_json::json!({
@@ -1158,9 +1321,12 @@ async fn apply_non_motion_cmd(
                 .await;
             }
             "scroll" => {
+                // `libei` reports scroll deltas in wl_pointer::axis sign convention (+dy = down),
+                // whereas xdg-desktop-portal RemoteDesktop.NotifyPointerAxis expects inverted sign
+                // (-dy = down) on both KDE KWin and GNOME Mutter!
                 let _ = tokio::time::timeout(
                     Duration::from_millis(200),
-                    rd_proxy.call_method("NotifyPointerAxis", &(sp.clone(), empty, dx, dy)),
+                    rd_proxy.call_method("NotifyPointerAxis", &(sp.clone(), empty, -dx, -dy)),
                 )
                 .await;
             }

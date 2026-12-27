@@ -12,6 +12,7 @@ pub mod hotspot;
 pub mod proximity;
 pub mod state;
 pub mod transfer;
+pub mod uinput_injector;
 pub mod universal_control;
 pub mod updater;
 

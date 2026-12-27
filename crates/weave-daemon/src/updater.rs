@@ -228,16 +228,18 @@ pub async fn apply_linux_update(repo: &str) -> Result<String> {
             .await;
         let _ = Command::new("kbuildsycoca6").status().await;
     }
-    let cam_script_src = extract_dir.join("scripts/setup-camera-module.sh");
-    if cam_script_src.is_file() {
-        let scripts_dir = home.join(".local/share/weave");
-        let _ = tokio::fs::create_dir_all(&scripts_dir).await;
-        let dst = scripts_dir.join("setup-camera-module.sh");
-        let _ = tokio::fs::copy(&cam_script_src, &dst).await;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755));
+    for script in ["setup-camera-module.sh", "setup-login-control.sh"] {
+        let script_src = extract_dir.join("scripts").join(script);
+        if script_src.is_file() {
+            let scripts_dir = home.join(".local/share/weave");
+            let _ = tokio::fs::create_dir_all(&scripts_dir).await;
+            let dst = scripts_dir.join(script);
+            let _ = tokio::fs::copy(&script_src, &dst).await;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755));
+            }
         }
     }
 

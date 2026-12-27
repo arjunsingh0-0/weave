@@ -714,6 +714,24 @@ impl WeaveCore {
         info!("encrypted session #{my_session_id} established with {peer_name} ({peer_id}), SAS={sas_code}");
         if self.trusted.read().await.contains_key(&peer_id) {
             self.announce_file_server_to(&peer_id).await;
+            // If Deskflow Server is already active on this PC for this peer (e.g. peer just booted
+            // onto SDDM/GDM login screen or handed over from weave-login -> user weaved),
+            // automatically re-attach Seamless Mouse & Keyboard with zero clicks!
+            if let Some(edge) = self.universal_control.active_server_edge_for(&peer_id).await {
+                let opp = crate::universal_control::opposite_edge(&edge);
+                info!("Auto-reattaching Deskflow to {peer_name} (return_edge={opp})");
+                let _ = self
+                    .send_to_peer(
+                        &peer_id,
+                        WeaveMessage::UniversalControl {
+                            action: "start".into(),
+                            message: String::new(),
+                            edge: opp.into(),
+                            pos_norm: 0.5,
+                        },
+                    )
+                    .await;
+            }
             // Auto-arm this trusted peer's dedicated standby virtual camera slot
             // (Phone -> /dev/video10, Desktop -> /dev/video11) with LED OFF until Meet/OBS opens it!
             if self.settings.read().await.continuity_camera {

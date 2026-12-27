@@ -39,6 +39,7 @@ jobs:
           install -m 644 assets/icons/org.weave-symbolic.svg stage/icons/org.weave-symbolic.svg
           install -m 644 apps/weave-settings/org.weave.Settings.desktop stage/applications/org.weave.Settings.desktop
           install -m 755 packaging/setup-camera-module.sh stage/scripts/setup-camera-module.sh
+          install -m 755 packaging/setup-login-control.sh stage/scripts/setup-login-control.sh
           mkdir -p dist
           tar -C stage -czf "dist/weave-linux-x86_64.tar.gz" .
 
