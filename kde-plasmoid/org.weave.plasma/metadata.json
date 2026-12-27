@@ -9,7 +9,7 @@
         "Category": "System Information",
         "Description": "Seamless Apple-style Continuity mesh for KDE Plasma 6 — Universal Clipboard, AirDrop, Continuity Camera, Phone Photos in Dolphin, and real-time Audio Relay.",
         "EnabledByDefault": true,
-        "Icon": "network-wireless-signal-excellent-symbolic",
+        "Icon": "org.weave",
         "Id": "org.weave.plasma",
         "License": "MIT",
         "Name": "Weave Continuity",

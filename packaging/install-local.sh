@@ -21,11 +21,13 @@ install -m 644 "$ROOT_DIR/assets/icons/org.weave-symbolic.svg" \
   "$HOME/.local/share/icons/hicolor/scalable/apps/org.weave-symbolic.svg"
 install -m 644 "$ROOT_DIR/assets/icons/org.weave.svg" \
   "$HOME/.local/share/pixmaps/org.weave.svg"
-sed "s|^Icon=org.weave$|Icon=$HOME/.local/share/icons/hicolor/scalable/apps/org.weave.svg|" \
+sed -e "s|^Icon=org.weave$|Icon=$HOME/.local/share/icons/hicolor/scalable/apps/org.weave.svg|" \
+    -e "s|^Exec=weave-settings$|Exec=$HOME/.local/bin/weave-settings|" \
   "$ROOT_DIR/apps/weave-settings/org.weave.Settings.desktop" \
   > "$HOME/.local/share/applications/org.weave.Settings.desktop"
+command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" || true
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$HOME/.local/share/applications" || true
-command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 || true
+command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 --noincremental || true
 
 echo "▶ Installing systemd user service..."
 mkdir -p "$HOME/.config/systemd/user"

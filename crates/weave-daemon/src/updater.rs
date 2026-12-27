@@ -190,17 +190,38 @@ pub async fn apply_linux_update(repo: &str) -> Result<String> {
         copy_dir_files(&ext_src, &ext_dst).await;
     }
 
-    // Update KDE Plasma 6 Plasmoid if kpackagetool6 is installed
+    // Install or upgrade KDE Plasma 6 System Tray Plasmoid (`-u` alone fails when switching
+    // from GNOME -> KDE where the user plasmoid was never installed yet!)
     let kde_src = extract_dir.join("kde-plasmoid/org.weave.plasma");
     if kde_src.is_dir() {
-        let _ = Command::new("kpackagetool6")
-            .args(["-t", "Plasma/Applet", "-u", &kde_src.to_string_lossy()])
+        let kde_arg = kde_src.to_string_lossy().to_string();
+        let upgraded = Command::new("kpackagetool6")
+            .args(["-t", "Plasma/Applet", "-u", &kde_arg])
             .status()
-            .await;
+            .await
+            .map(|s| s.success())
+            .unwrap_or(false);
+        let installed = if upgraded {
+            true
+        } else {
+            Command::new("kpackagetool6")
+                .args(["-t", "Plasma/Applet", "-i", &kde_arg])
+                .status()
+                .await
+                .map(|s| s.success())
+                .unwrap_or(false)
+        };
+        if !installed {
+            // Fallback: place directly into user plasmoids dir so KDE picks it up even if
+            // kpackagetool6 is not installed yet or conflicted with a /usr/share copy
+            let plasmoid_dst = home.join(".local/share/plasma/plasmoids/org.weave.plasma");
+            copy_dir_recursive(&kde_src, &plasmoid_dst);
+        }
     }
 
-    // Update Weave Tri-Mesh Knot scalable icons + desktop launcher entry (with absolute Icon= path
-    // so KDE Kickoff & GNOME App Grid ALWAYS render the Tri-Mesh Knot logo without cache misses!)
+    // Update Weave Tri-Mesh Knot scalable icons + desktop launcher entry (with absolute Icon= &
+    // Exec= paths so KDE Task Manager, Kickoff & GNOME App Grid ALWAYS render the Tri-Mesh Knot
+    // logo and launch ~/.local/bin/weave-settings instead of a stale /usr/bin/.deb copy!)
     let icons_src = extract_dir.join("icons");
     let installed_icon_path = home.join(".local/share/icons/hicolor/scalable/apps/org.weave.svg");
     if icons_src.is_dir() {
@@ -208,6 +229,10 @@ pub async fn apply_linux_update(repo: &str) -> Result<String> {
         copy_dir_files(&icons_src, &icon_dst).await;
         let pix_dst = home.join(".local/share/pixmaps");
         copy_dir_files(&icons_src, &pix_dst).await;
+        let _ = Command::new("gtk-update-icon-cache")
+            .args(["-f", "-t", &home.join(".local/share/icons/hicolor").to_string_lossy()])
+            .status()
+            .await;
     }
     let desktop_src = extract_dir.join("applications/org.weave.Settings.desktop");
     if desktop_src.is_file() {
@@ -220,13 +245,23 @@ pub async fn apply_linux_update(repo: &str) -> Result<String> {
                     &format!("Icon={}", installed_icon_path.display()),
                 );
             }
+            let local_settings = bin_dir.join("weave-settings");
+            if local_settings.is_file() {
+                content = content.replace(
+                    "Exec=weave-settings",
+                    &format!("Exec={}", local_settings.display()),
+                );
+            }
             let _ = tokio::fs::write(apps_dir.join("org.weave.Settings.desktop"), content).await;
         }
         let _ = Command::new("update-desktop-database")
             .arg(&apps_dir)
             .status()
             .await;
-        let _ = Command::new("kbuildsycoca6").status().await;
+        let _ = Command::new("kbuildsycoca6")
+            .arg("--noincremental")
+            .status()
+            .await;
     }
     for script in ["setup-camera-module.sh", "setup-login-control.sh"] {
         let script_src = extract_dir.join("scripts").join(script);
@@ -331,6 +366,21 @@ async fn copy_dir_files(src: &PathBuf, dst: &PathBuf) {
             let p = entry.path();
             if p.is_file() {
                 let _ = tokio::fs::copy(&p, dst.join(entry.file_name())).await;
+            }
+        }
+    }
+}
+
+fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) {
+    let _ = std::fs::create_dir_all(dst);
+    if let Ok(entries) = std::fs::read_dir(src) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let target = dst.join(entry.file_name());
+            if path.is_dir() {
+                copy_dir_recursive(&path, &target);
+            } else if path.is_file() {
+                let _ = std::fs::copy(&path, &target);
             }
         }
     }

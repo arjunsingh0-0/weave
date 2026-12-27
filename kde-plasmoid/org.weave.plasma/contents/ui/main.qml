@@ -76,6 +76,9 @@ PlasmoidItem {
     }
 
     function runCmd(cmd) {
+        if (cmd.indexOf("qdbus6 ") === 0) {
+            cmd = "PATH=\"$PATH:/usr/lib/qt6/bin\"; $(command -v qdbus6 || command -v qdbus || echo qdbus6) " + cmd.slice(7);
+        }
         execSource.connectSource(cmd);
     }
 

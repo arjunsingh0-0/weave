@@ -7,4 +7,5 @@ Terminal=false
 Type=Application
 Categories=Settings;System;Network;GTK;
 Keywords=weave;continuity;airdrop;clipboard;phone;handoff;
+StartupWMClass=org.weave.Settings
 StartupNotify=true
