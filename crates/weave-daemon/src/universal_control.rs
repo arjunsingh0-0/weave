@@ -259,6 +259,7 @@ struct ActiveCaptureServer {
     peer_name: String,
     edge: String,
     bounds: ScreenRect,
+    peer_tx: Arc<std::sync::RwLock<mpsc::Sender<WeaveMessage>>>,
     running: Arc<AtomicBool>,
     capturing: Arc<AtomicBool>,
     enter_acked: Arc<AtomicBool>,
@@ -434,9 +435,10 @@ impl UniversalControlEngine {
         let activation_id = Arc::new(AtomicU32::new(0));
         let (release_tx, mut release_rx) = mpsc::channel::<f64>(8);
 
+        let shared_peer_tx = Arc::new(std::sync::RwLock::new(peer_tx.clone()));
         let ei_running = Arc::clone(&running);
         let ei_capturing = Arc::clone(&capturing);
-        let ei_peer_tx = peer_tx.clone();
+        let ei_peer_tx = Arc::clone(&shared_peer_tx);
         let ei_rel_tx = release_tx.clone();
         let ei_thread = std::thread::Builder::new()
             .name("weave-libei-rx".into())
@@ -459,7 +461,7 @@ impl UniversalControlEngine {
         let sig_acked = Arc::clone(&enter_acked);
         let sig_act_id = Arc::clone(&activation_id);
         let sig_edge = edge.clone();
-        let sig_tx = peer_tx.clone();
+        let sig_tx = Arc::clone(&shared_peer_tx);
         let sig_running = Arc::clone(&running);
         let sig_rel_tx = release_tx.clone();
 
@@ -489,12 +491,14 @@ impl UniversalControlEngine {
                             sig_acked.store(false, Ordering::SeqCst);
                             sig_capturing.store(true, Ordering::SeqCst);
                             info!("Deskflow cursor crossed '{sig_edge}' edge (aid={aid}, pos={pos_norm:.2})");
-                            let _ = sig_tx.try_send(WeaveMessage::UniversalControl {
-                                action: "enter".into(),
-                                message: String::new(),
-                                edge: opposite_edge(&sig_edge).into(),
-                                pos_norm,
-                            });
+                            if let Ok(tx) = sig_tx.read() {
+                                let _ = tx.try_send(WeaveMessage::UniversalControl {
+                                    action: "enter".into(),
+                                    message: String::new(),
+                                    edge: opposite_edge(&sig_edge).into(),
+                                    pos_norm,
+                                });
+                            }
 
                             // Anti-freeze watchdog: if client PC doesn't confirm RemoteDesktop ready
                             // within 1.5s, immediately release cursor back so laptop NEVER freezes!
@@ -522,12 +526,14 @@ impl UniversalControlEngine {
                         if sig_capturing.swap(false, Ordering::SeqCst) {
                             sig_acked.store(false, Ordering::SeqCst);
                             // Tell client to release any held keys/mouse buttons immediately
-                            let _ = sig_tx.try_send(WeaveMessage::UniversalControl {
-                                action: "release_keys".into(),
-                                message: String::new(),
-                                edge: String::new(),
-                                pos_norm,
-                            });
+                            if let Ok(tx) = sig_tx.read() {
+                                let _ = tx.try_send(WeaveMessage::UniversalControl {
+                                    action: "release_keys".into(),
+                                    message: String::new(),
+                                    edge: String::new(),
+                                    pos_norm,
+                                });
+                            }
                             let aid = sig_act_id.load(Ordering::SeqCst);
                             let (rx, ry) = return_cursor_pos(bounds, &sig_edge, pos_norm);
                             let mut rel_opts: HashMap<&str, Value<'_>> = HashMap::new();
@@ -576,6 +582,7 @@ impl UniversalControlEngine {
             peer_name,
             edge,
             bounds,
+            peer_tx: shared_peer_tx,
             running,
             capturing,
             enter_acked,
@@ -1246,14 +1253,24 @@ impl UniversalControlEngine {
         self.stop_client().await;
     }
 
-    /// Returns `Some(edge)` if this PC is currently running Deskflow Server targeting `peer_id`.
-    /// Used to automatically re-arm a peer right when it boots to SDDM/GDM or logs into desktop!
-    pub async fn active_server_edge_for(&self, peer_id: &str) -> Option<String> {
+    /// Hot-swaps the active Server's outgoing channel when the peer reconnects (e.g. boot login
+    /// screen -> logged-in desktop -> logout screen) and returns `Some(edge)` so the caller can
+    /// immediately re-send `UniversalControl { action: "start" }`!
+    pub async fn reattach_server_peer(
+        &self,
+        peer_id: &str,
+        new_tx: mpsc::Sender<WeaveMessage>,
+    ) -> Option<String> {
         let guard = self.server.lock().await;
-        guard
-            .as_ref()
-            .filter(|s| s.peer_id == peer_id)
-            .map(|s| s.edge.clone())
+        if let Some(srv) = guard.as_ref() {
+            if srv.peer_id == peer_id {
+                if let Ok(mut slot) = srv.peer_tx.write() {
+                    *slot = new_tx;
+                }
+                return Some(srv.edge.clone());
+            }
+        }
+        None
     }
 
     pub async fn status_json(&self) -> String {
@@ -1382,9 +1399,14 @@ fn run_libei_receiver_loop(
     eis_fd: c_int,
     running: Arc<AtomicBool>,
     capturing: Arc<AtomicBool>,
-    peer_tx: mpsc::Sender<WeaveMessage>,
+    peer_tx: Arc<std::sync::RwLock<mpsc::Sender<WeaveMessage>>>,
     release_tx: mpsc::Sender<f64>,
 ) {
+    let send_peer = |msg: WeaveMessage| {
+        if let Ok(tx) = peer_tx.read() {
+            let _ = tx.try_send(msg);
+        }
+    };
     unsafe {
         let ei = (libei.ei_new_receiver)(std::ptr::null_mut());
         if ei.is_null() {
@@ -1413,7 +1435,7 @@ fn run_libei_receiver_loop(
 
         let flush_motion = |dx: &mut f64, dy: &mut f64, lf: &mut Instant| {
             if dx.abs() > 0.01 || dy.abs() > 0.01 {
-                let _ = peer_tx.try_send(WeaveMessage::InputEvent {
+                send_peer(WeaveMessage::InputEvent {
                     kind: "motion".into(),
                     dx: *dx,
                     dy: *dy,
@@ -1470,7 +1492,7 @@ fn run_libei_receiver_loop(
                             flush_motion(&mut acc_dx, &mut acc_dy, &mut last_flush);
                             let btn = (libei.ei_event_button_get_button)(ev);
                             let press = (libei.ei_event_button_get_is_press)(ev);
-                            let _ = peer_tx.try_send(WeaveMessage::InputEvent {
+                            send_peer(WeaveMessage::InputEvent {
                                 kind: "button".into(),
                                 dx: 0.0,
                                 dy: 0.0,
@@ -1482,7 +1504,7 @@ fn run_libei_receiver_loop(
                             flush_motion(&mut acc_dx, &mut acc_dy, &mut last_flush);
                             let dx = (libei.ei_event_scroll_get_dx)(ev);
                             let dy = (libei.ei_event_scroll_get_dy)(ev);
-                            let _ = peer_tx.try_send(WeaveMessage::InputEvent {
+                            send_peer(WeaveMessage::InputEvent {
                                 kind: "scroll".into(),
                                 dx,
                                 dy,
@@ -1494,7 +1516,7 @@ fn run_libei_receiver_loop(
                             flush_motion(&mut acc_dx, &mut acc_dy, &mut last_flush);
                             let dx = (libei.ei_event_scroll_get_discrete_dx)(ev) as f64 / 120.0 * 15.0;
                             let dy = (libei.ei_event_scroll_get_discrete_dy)(ev) as f64 / 120.0 * 15.0;
-                            let _ = peer_tx.try_send(WeaveMessage::InputEvent {
+                            send_peer(WeaveMessage::InputEvent {
                                 kind: "scroll".into(),
                                 dx,
                                 dy,
@@ -1533,7 +1555,7 @@ fn run_libei_receiver_loop(
                                 alt_down = false;
                                 let _ = release_tx.try_send(0.5);
                             } else {
-                                let _ = peer_tx.try_send(WeaveMessage::InputEvent {
+                                send_peer(WeaveMessage::InputEvent {
                                     kind: "key".into(),
                                     dx: 0.0,
                                     dy: 0.0,

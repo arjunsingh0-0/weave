@@ -46,7 +46,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 ExecStart=${WEAVED_BIN} --login-screen --config-dir ${TARGET_HOME}/.config/weave --handover-uid ${TARGET_UID}
-Restart=on-failure
+Restart=always
 RestartSec=2
 Environment=RUST_LOG=weave_daemon=info
 
@@ -55,7 +55,7 @@ WantedBy=multi-user.target
 EOF
 
 systemctl daemon-reload
-systemctl enable weave-login.service
+systemctl enable --now weave-login.service
 
 echo ""
 echo "✓ Weave Boot Login-Screen Mouse & Keyboard Sharing enabled!"

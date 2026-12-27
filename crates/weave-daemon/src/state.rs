@@ -715,22 +715,29 @@ impl WeaveCore {
         if self.trusted.read().await.contains_key(&peer_id) {
             self.announce_file_server_to(&peer_id).await;
             // If Deskflow Server is already active on this PC for this peer (e.g. peer just booted
-            // onto SDDM/GDM login screen or handed over from weave-login -> user weaved),
-            // automatically re-attach Seamless Mouse & Keyboard with zero clicks!
-            if let Some(edge) = self.universal_control.active_server_edge_for(&peer_id).await {
-                let opp = crate::universal_control::opposite_edge(&edge);
-                info!("Auto-reattaching Deskflow to {peer_name} (return_edge={opp})");
-                let _ = self
-                    .send_to_peer(
-                        &peer_id,
-                        WeaveMessage::UniversalControl {
-                            action: "start".into(),
-                            message: String::new(),
-                            edge: opp.into(),
-                            pos_norm: 0.5,
-                        },
-                    )
-                    .await;
+            // onto SDDM/GDM login screen, logged out, or handed over to user weaved),
+            // hot-swap the live channel and automatically re-attach with zero clicks!
+            let live_tx_opt = self.peers.read().await.get(&peer_id).and_then(|p| p.tx.clone());
+            if let Some(live_tx) = live_tx_opt {
+                if let Some(edge) = self
+                    .universal_control
+                    .reattach_server_peer(&peer_id, live_tx)
+                    .await
+                {
+                    let opp = crate::universal_control::opposite_edge(&edge);
+                    info!("Auto-reattaching Deskflow to {peer_name} (return_edge={opp})");
+                    let _ = self
+                        .send_to_peer(
+                            &peer_id,
+                            WeaveMessage::UniversalControl {
+                                action: "start".into(),
+                                message: String::new(),
+                                edge: opp.into(),
+                                pos_norm: 0.5,
+                            },
+                        )
+                        .await;
+                }
             }
             // Auto-arm this trusted peer's dedicated standby virtual camera slot
             // (Phone -> /dev/video10, Desktop -> /dev/video11) with LED OFF until Meet/OBS opens it!

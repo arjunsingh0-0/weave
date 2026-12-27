@@ -47,6 +47,22 @@ struct Args {
     handover_uid: Option<u32>,
 }
 
+/// Returns true when the given UID currently has an active logged-in desktop session
+/// (checked via `loginctl show-user <uid> -p State --value == active`).
+/// Returns false on boot (SDDM/GDM login screen) AND right after logout!
+async fn is_user_session_active(uid: u32) -> bool {
+    if let Ok(out) = tokio::process::Command::new("loginctl")
+        .args(["show-user", &uid.to_string(), "-p", "State", "--value"])
+        .output()
+        .await
+    {
+        if out.status.success() {
+            return String::from_utf8_lossy(&out.stdout).trim() == "active";
+        }
+    }
+    false
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -59,14 +75,22 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     let headless = args.no_dbus || args.login_screen;
 
-    // In `--login-screen` mode, if the user is ALREADY logged in (e.g. service restarted manually),
-    // exit cleanly immediately so user `weaved.service` owns port 42421!
+    // In `--login-screen` mode, wait silently at 0% CPU whenever the user IS logged in,
+    // and wake up immediately on boot OR whenever the user logs out back to SDDM/GDM!
     if args.login_screen {
         if let Some(uid) = args.handover_uid {
-            let bus_path = format!("/run/user/{uid}/bus");
-            if std::path::Path::new(&bus_path).exists() {
-                info!("user UID {uid} session already active ({bus_path}); yielding to user weaved.service");
-                return Ok(());
+            if is_user_session_active(uid).await {
+                info!("user UID {uid} session is active; weave-login standing by at 0% CPU until logout/reboot");
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+                loop {
+                    tick.tick().await;
+                    if !is_user_session_active(uid).await {
+                        info!("user UID {uid} logged out — activating login-screen Mouse & Keyboard sharing!");
+                        // Brief settle so user weaved releases port 42421 cleanly
+                        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                        break;
+                    }
+                }
             }
         }
     }
@@ -81,7 +105,22 @@ async fn main() -> Result<()> {
         identity.fingerprint()
     );
 
-    let listener = TcpListener::bind(("0.0.0.0", args.port)).await?;
+    // Retry bind briefly to make login <-> desktop port 42421 handover 100% race-free!
+    let mut listener_opt = None;
+    for attempt in 0..12 {
+        match TcpListener::bind(("0.0.0.0", args.port)).await {
+            Ok(l) => {
+                listener_opt = Some(l);
+                break;
+            }
+            Err(e) if attempt < 11 => {
+                tracing::debug!("port {} busy during handover (attempt {}), retrying: {e}", args.port, attempt + 1);
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let listener = listener_opt.expect("listener bound");
     let actual_port = listener.local_addr()?.port();
     info!("encrypted peer listener bound on 0.0.0.0:{actual_port}");
 
@@ -181,13 +220,11 @@ async fn main() -> Result<()> {
         let handover_uid = if args.login_screen { args.handover_uid } else { None };
         let wait_handover = async move {
             if let Some(uid) = handover_uid {
-                let bus_path = format!("/run/user/{uid}/bus");
-                let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+                let mut tick = tokio::time::interval(std::time::Duration::from_millis(800));
                 loop {
                     tick.tick().await;
-                    if std::path::Path::new(&bus_path).exists() {
-                        info!("user UID {uid} logged in ({bus_path}) — handing port 42421 over to user weaved.service!");
-                        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                    if is_user_session_active(uid).await {
+                        info!("user UID {uid} logged in — handing port 42421 over to user weaved.service!");
                         break;
                     }
                 }
