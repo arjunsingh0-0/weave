@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::net::TcpStream as StdTcpStream;
+use std::net::{SocketAddr, TcpStream as StdTcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -18,6 +18,12 @@ use crate::state::{PeerFileServerEndpoint, WeaveCore};
 
 const TTL: Duration = Duration::from_secs(30);
 const ROOT_INO: u64 = 1;
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(1200);
+const JSON_READ_TIMEOUT: Duration = Duration::from_secs(3);
+const FILE_READ_TIMEOUT: Duration = Duration::from_secs(4);
+const FILE_TOTAL_DEADLINE: Duration = Duration::from_secs(12);
+const PEER_FAILURE_BACKOFF: Duration = Duration::from_secs(15);
+const RT_LOCK_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Deserialize)]
 struct AlbumEntry {
@@ -40,6 +46,11 @@ struct MediaItem {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum NodeKey {
     Root,
+    /// Virtual 0-byte marker files (`.nomedia`, `.trackerignore`) so GNOME `localsearch-3`
+    /// and media scanners immediately skip crawling `~/Weave`!
+    IndexerIgnore {
+        name: String,
+    },
     Device {
         dev_id: String,
     },
@@ -106,9 +117,19 @@ pub struct WeaveFuseFs {
     ram_file_cache: RwLock<HashMap<u64, Arc<Vec<u8>>>>,
     albums_cache: RwLock<HashMap<String, CachedAlbums>>,
     items_cache: RwLock<HashMap<(String, String), CachedItems>>,
+    failed_peers: RwLock<HashMap<String, Instant>>,
 }
 
 impl WeaveFuseFs {
+    pub fn unmount() {
+        if let Some(home) = dirs::home_dir() {
+            let mountpoint = home.join("Weave");
+            let _ = std::process::Command::new("fusermount3")
+                .args(["-uz", &mountpoint.to_string_lossy()])
+                .output();
+        }
+    }
+
     pub fn mount(core: Arc<WeaveCore>, rt: tokio::runtime::Handle) -> Option<BackgroundSession> {
         let home = dirs::home_dir()?;
         let mountpoint = home.join("Weave");
@@ -120,6 +141,9 @@ impl WeaveFuseFs {
         let _ = std::process::Command::new("gio")
             .args(["mount", "-u", "dav://127.0.0.1:42429/"])
             .output();
+
+        // Ensure KDE Baloo never recursively indexes ~/Weave!
+        exclude_from_kde_baloo(&mountpoint);
 
         if let Err(e) = fs::create_dir_all(&mountpoint) {
             warn!("failed to create ~/Weave mountpoint: {e}");
@@ -160,6 +184,7 @@ impl WeaveFuseFs {
             ram_file_cache: RwLock::new(HashMap::new()),
             albums_cache: RwLock::new(HashMap::new()),
             items_cache: RwLock::new(HashMap::new()),
+            failed_peers: RwLock::new(HashMap::new()),
         };
 
         let opts = vec![
@@ -257,22 +282,49 @@ impl WeaveFuseFs {
 
         let result: Vec<NodeMeta> = match parent.key {
             NodeKey::Root => {
-                let devices = self.rt.block_on(self.core.list_devices());
-                devices
-                    .into_iter()
-                    .filter(|d| d.trusted && d.connected)
-                    .map(|d| {
-                        self.intern_node(
-                            NodeKey::Device {
-                                dev_id: d.device_id,
-                            },
-                            sanitize_entry_name(&d.device_name),
-                            FileType::Directory,
-                            0,
-                            now,
-                        )
+                let devices = self
+                    .rt
+                    .block_on(async {
+                        tokio::time::timeout(RT_LOCK_TIMEOUT, self.core.list_devices()).await
                     })
-                    .collect()
+                    .unwrap_or_default();
+                let mut entries: Vec<NodeMeta> = vec![
+                    self.intern_node(
+                        NodeKey::IndexerIgnore {
+                            name: ".nomedia".into(),
+                        },
+                        ".nomedia".into(),
+                        FileType::RegularFile,
+                        0,
+                        now,
+                    ),
+                    self.intern_node(
+                        NodeKey::IndexerIgnore {
+                            name: ".trackerignore".into(),
+                        },
+                        ".trackerignore".into(),
+                        FileType::RegularFile,
+                        0,
+                        now,
+                    ),
+                ];
+                entries.extend(
+                    devices
+                        .into_iter()
+                        .filter(|d| d.trusted && d.connected)
+                        .map(|d| {
+                            self.intern_node(
+                                NodeKey::Device {
+                                    dev_id: d.device_id,
+                                },
+                                sanitize_entry_name(&d.device_name),
+                                FileType::Directory,
+                                0,
+                                now,
+                            )
+                        }),
+                );
+                entries
             }
             NodeKey::Device { dev_id } => vec![
                 self.intern_node(
@@ -367,17 +419,50 @@ impl WeaveFuseFs {
         result
     }
 
+    fn is_peer_backed_off(&self, dev_id: &str) -> bool {
+        if let Some(failed_at) = self.failed_peers.read().unwrap().get(dev_id) {
+            if failed_at.elapsed() < PEER_FAILURE_BACKOFF {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn note_peer_failure(&self, dev_id: &str) {
+        self.failed_peers
+            .write()
+            .unwrap()
+            .insert(dev_id.to_string(), Instant::now());
+    }
+
+    fn clear_peer_failure(&self, dev_id: &str) {
+        self.failed_peers.write().unwrap().remove(dev_id);
+    }
+
+    fn get_endpoint_nonblocking(&self, dev_id: &str) -> Option<PeerFileServerEndpoint> {
+        if self.is_peer_backed_off(dev_id) {
+            return None;
+        }
+        self.rt
+            .block_on(async {
+                tokio::time::timeout(RT_LOCK_TIMEOUT, self.core.get_peer_file_server(dev_id)).await
+            })
+            .ok()
+            .flatten()
+    }
+
     fn get_albums(&self, dev_id: &str) -> Vec<AlbumEntry> {
         if let Some(hit) = self.albums_cache.read().unwrap().get(dev_id) {
             if hit.fetched_at.elapsed() < Duration::from_secs(60) {
                 return hit.albums.clone();
             }
         }
-        let Some(ep) = self.rt.block_on(self.core.get_peer_file_server(dev_id)) else {
+        let Some(ep) = self.get_endpoint_nonblocking(dev_id) else {
             return Vec::new();
         };
         match fetch_json_sync::<Vec<AlbumEntry>>(&ep, "/albums") {
             Ok(albums) => {
+                self.clear_peer_failure(dev_id);
                 self.albums_cache.write().unwrap().insert(
                     dev_id.to_string(),
                     CachedAlbums {
@@ -388,7 +473,8 @@ impl WeaveFuseFs {
                 albums
             }
             Err(e) => {
-                warn!("FUSE get_albums failed: {e}");
+                self.note_peer_failure(dev_id);
+                warn!("FUSE get_albums failed (backing off 15s): {e}");
                 Vec::new()
             }
         }
@@ -401,12 +487,13 @@ impl WeaveFuseFs {
                 return hit.items.clone();
             }
         }
-        let Some(ep) = self.rt.block_on(self.core.get_peer_file_server(dev_id)) else {
+        let Some(ep) = self.get_endpoint_nonblocking(dev_id) else {
             return Vec::new();
         };
         let path = format!("/album?name={}", percent_encode(album));
         match fetch_json_sync::<Vec<MediaItem>>(&ep, &path) {
             Ok(items) => {
+                self.clear_peer_failure(dev_id);
                 self.items_cache.write().unwrap().insert(
                     key,
                     CachedItems {
@@ -417,7 +504,8 @@ impl WeaveFuseFs {
                 items
             }
             Err(e) => {
-                warn!("FUSE get_album_items('{album}') failed: {e}");
+                self.note_peer_failure(dev_id);
+                warn!("FUSE get_album_items('{album}') failed (backing off 15s): {e}");
                 Vec::new()
             }
         }
@@ -430,11 +518,12 @@ impl WeaveFuseFs {
                 return hit.items.clone();
             }
         }
-        let Some(ep) = self.rt.block_on(self.core.get_peer_file_server(dev_id)) else {
+        let Some(ep) = self.get_endpoint_nonblocking(dev_id) else {
             return Vec::new();
         };
         match fetch_json_sync::<Vec<MediaItem>>(&ep, "/downloads") {
             Ok(items) => {
+                self.clear_peer_failure(dev_id);
                 self.items_cache.write().unwrap().insert(
                     key,
                     CachedItems {
@@ -445,14 +534,15 @@ impl WeaveFuseFs {
                 items
             }
             Err(e) => {
-                warn!("FUSE get_downloads failed: {e}");
+                self.note_peer_failure(dev_id);
+                warn!("FUSE get_downloads failed (backing off 15s): {e}");
                 Vec::new()
             }
         }
     }
 
     /// Downloads the requested remote file once into local NVMe `/tmp/weave-fs-cache`
-    /// so Nautilus thumbnailing, Loupe viewing, and copy/paste are blazingly fast.
+    /// with strict connect & total-deadline timeouts so Nautilus/Dolphin NEVER freeze!
     fn ensure_cached_file(&self, node: &NodeMeta) -> Result<PathBuf> {
         let (dev_id, url_path, cache_name) = match &node.key {
             NodeKey::PhotoFile {
@@ -479,12 +569,16 @@ impl WeaveFuseFs {
         }
 
         let ep = self
-            .rt
-            .block_on(self.core.get_peer_file_server(dev_id))
-            .ok_or_else(|| anyhow!("peer file server offline"))?;
+            .get_endpoint_nonblocking(dev_id)
+            .ok_or_else(|| anyhow!("peer file server offline or backed off"))?;
 
         let tmp_path = cached_path.with_extension("part");
-        download_http_to_file(&ep, &url_path, &tmp_path)?;
+        if let Err(e) = download_http_to_file(&ep, &url_path, &tmp_path) {
+            let _ = fs::remove_file(&tmp_path);
+            self.note_peer_failure(dev_id);
+            return Err(e);
+        }
+        self.clear_peer_failure(dev_id);
         fs::rename(&tmp_path, &cached_path)?;
         Ok(cached_path)
     }
@@ -556,6 +650,10 @@ impl Filesystem for WeaveFuseFs {
             reply.error(2);
             return;
         };
+        if matches!(node.key, NodeKey::IndexerIgnore { .. }) {
+            reply.data(&[]);
+            return;
+        }
         // Fast path: serve consecutive 128KB FUSE reads directly from RAM without re-opening disk
         if let Some(mem) = self.ram_file_cache.read().unwrap().get(&ino).cloned() {
             let start = (offset.max(0) as usize).min(mem.len());
@@ -602,14 +700,23 @@ impl Filesystem for WeaveFuseFs {
     }
 }
 
+fn connect_with_strict_timeout(ep: &PeerFileServerEndpoint) -> Result<StdTcpStream> {
+    let addr: SocketAddr = (ep.host_ip.as_str(), ep.port)
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| anyhow!("could not resolve {}:{}", ep.host_ip, ep.port))?;
+    let sock = StdTcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
+    let _ = sock.set_nodelay(true);
+    Ok(sock)
+}
+
 fn fetch_json_sync<T: serde::de::DeserializeOwned>(
     ep: &PeerFileServerEndpoint,
     path: &str,
 ) -> Result<T> {
-    let mut sock = StdTcpStream::connect((ep.host_ip.as_str(), ep.port))?;
-    let _ = sock.set_nodelay(true);
-    sock.set_read_timeout(Some(Duration::from_secs(6)))?;
-    sock.set_write_timeout(Some(Duration::from_secs(6)))?;
+    let mut sock = connect_with_strict_timeout(ep)?;
+    sock.set_read_timeout(Some(JSON_READ_TIMEOUT))?;
+    sock.set_write_timeout(Some(JSON_READ_TIMEOUT))?;
     let req = format!(
         "GET {path} HTTP/1.1\r\nHost: {}:{}\r\nX-Weave-Token: {}\r\nConnection: close\r\n\r\n",
         ep.host_ip, ep.port, ep.token
@@ -630,10 +737,10 @@ fn download_http_to_file(
     path: &str,
     dest: &PathBuf,
 ) -> Result<()> {
-    let mut sock = StdTcpStream::connect((ep.host_ip.as_str(), ep.port))?;
-    let _ = sock.set_nodelay(true);
-    sock.set_read_timeout(Some(Duration::from_secs(20)))?;
-    sock.set_write_timeout(Some(Duration::from_secs(10)))?;
+    let started = Instant::now();
+    let mut sock = connect_with_strict_timeout(ep)?;
+    sock.set_read_timeout(Some(FILE_READ_TIMEOUT))?;
+    sock.set_write_timeout(Some(FILE_READ_TIMEOUT))?;
     let req = format!(
         "GET {path} HTTP/1.1\r\nHost: {}:{}\r\nX-Weave-Token: {}\r\nConnection: close\r\n\r\n",
         ep.host_ip, ep.port, ep.token
@@ -645,6 +752,9 @@ fn download_http_to_file(
     let mut header_buf = Vec::with_capacity(1024);
     let mut one = [0u8; 1];
     loop {
+        if started.elapsed() > FILE_TOTAL_DEADLINE {
+            return Err(anyhow!("HTTP header deadline exceeded"));
+        }
         if sock.read_exact(&mut one).is_err() {
             return Err(anyhow!("EOF before HTTP headers completed"));
         }
@@ -662,9 +772,65 @@ fn download_http_to_file(
     }
 
     let mut out = fs::File::create(dest)?;
-    std::io::copy(&mut sock, &mut out)?;
+    let mut buf = [0u8; 65536];
+    loop {
+        if started.elapsed() > FILE_TOTAL_DEADLINE {
+            return Err(anyhow!("file download exceeded 12s FUSE safety deadline"));
+        }
+        match sock.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => out.write_all(&buf[..n])?,
+            Err(e) => return Err(e.into()),
+        }
+    }
     out.flush()?;
     Ok(())
+}
+
+/// Ensures KDE Plasma's Baloo file indexer excludes `~/Weave` so it NEVER recursively crawls
+/// remote phones/PCs over FUSE and hangs Dolphin or plasmashell!
+fn exclude_from_kde_baloo(mountpoint: &PathBuf) {
+    let Some(cfg) = dirs::config_dir() else {
+        return;
+    };
+    let baloo_path = cfg.join("baloofilerc");
+    let mp_str = mountpoint.to_string_lossy().to_string();
+    let existing = fs::read_to_string(&baloo_path).unwrap_or_default();
+    if existing.contains(&mp_str) || existing.contains("$HOME/Weave") {
+        return;
+    }
+
+    let updated = if existing.contains("exclude folders[$e]=") {
+        existing
+            .lines()
+            .map(|line| {
+                if let Some(rest) = line.strip_prefix("exclude folders[$e]=") {
+                    if rest.trim().is_empty() {
+                        format!("exclude folders[$e]=$HOME/Weave/")
+                    } else {
+                        format!("exclude folders[$e]={rest},$HOME/Weave/")
+                    }
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    } else if existing.contains("[General]") {
+        existing.replacen(
+            "[General]",
+            "[General]\nexclude folders[$e]=$HOME/Weave/",
+            1,
+        )
+    } else {
+        format!("{existing}\n[General]\nexclude folders[$e]=$HOME/Weave/\n")
+    };
+
+    if let Some(parent) = baloo_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(&baloo_path, updated);
 }
 
 /// Replaces any legacy `dav://127.0.0.1:42429` bookmark with a single clean

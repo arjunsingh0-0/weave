@@ -72,6 +72,7 @@ PartOf=graphical-session.target
 [Service]
 Type=simple
 ExecStart=/bin/sh -c 'if [ -x "$HOME/.local/bin/weaved" ]; then exec "$HOME/.local/bin/weaved"; else exec /usr/bin/weaved; fi'
+ExecStopPost=-/bin/sh -c 'fusermount3 -uz "$HOME/Weave" 2>/dev/null || true'
 Restart=on-failure
 RestartSec=2
 Environment=RUST_LOG=weave_daemon=info

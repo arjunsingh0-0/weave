@@ -254,6 +254,7 @@ pub async fn apply_linux_update(repo: &str) -> Result<String> {
             [Service]\n\
             Type=simple\n\
             ExecStart=%h/.local/bin/weaved\n\
+            ExecStopPost=-/bin/sh -c 'fusermount3 -uz \"$HOME/Weave\" 2>/dev/null || true'\n\
             Restart=on-failure\n\
             RestartSec=2\n\
             Environment=RUST_LOG=weave_daemon=info\n\n\

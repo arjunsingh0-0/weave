@@ -71,7 +71,7 @@ async fn main() -> Result<()> {
     }
 
     // Mount native local FUSE3 filesystem at ~/Weave (instant Dolphin & GNOME Files previews!)
-    let _fuse_session = if args.no_dbus {
+    let mut fuse_session = if args.no_dbus {
         None
     } else {
         weave_daemon::fuse_fs::WeaveFuseFs::mount(Arc::clone(&core), tokio::runtime::Handle::current())
@@ -161,7 +161,9 @@ async fn main() -> Result<()> {
     {
         tokio::signal::ctrl_c().await?;
     }
-    info!("shutting down weaved cleanly (releasing Deskflow, Audio Relay & Camera)");
+    info!("shutting down weaved cleanly (releasing Deskflow, Audio Relay, Camera & FUSE ~/Weave)");
     core.shutdown().await;
+    drop(fuse_session.take());
+    weave_daemon::fuse_fs::WeaveFuseFs::unmount();
     Ok(())
 }
