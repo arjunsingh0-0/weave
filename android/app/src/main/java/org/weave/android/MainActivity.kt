@@ -5,6 +5,7 @@ import android.app.NotificationManager
 import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -13,12 +14,17 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -37,9 +43,12 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Devices
@@ -52,7 +61,9 @@ import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.WifiTethering
 import androidx.compose.material.icons.rounded.Videocam
@@ -61,9 +72,11 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -75,6 +88,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -89,10 +103,16 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.drawable.toBitmap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.weave.android.service.AudioRelayUiState
 import org.weave.android.service.CameraUiState
+import org.weave.android.service.NotificationFilterMode
+import org.weave.android.service.NotificationFilterStore
 import org.weave.android.service.PeerUiState
 import org.weave.android.service.WeaveClipboardAccessibilityService
 import org.weave.android.service.WeaveNotificationListener
@@ -218,11 +238,17 @@ private fun WeaveRootApp(
     onRequestBatteryUnrestricted: () -> Unit,
 ) {
     var selectedTab by remember { mutableIntStateOf(0) }
+    var showNotifAppPicker by remember { mutableStateOf(false) }
     val peers by WeaveService.peersFlow.collectAsState()
     val statusMsg by WeaveService.statusFlow.collectAsState()
     val cameraState by WeaveService.cameraStateFlow.collectAsState()
     val audioRelayState by WeaveService.audioRelayStateFlow.collectAsState()
     val updateInfo by WeaveService.updateAvailableFlow.collectAsState()
+
+    if (showNotifAppPicker) {
+        NotificationAppsScreen(onBack = { showNotifAppPicker = false })
+        return
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -288,6 +314,7 @@ private fun WeaveRootApp(
                 padding = padding,
                 onRequestRuntimePerms = onRequestRuntimePerms,
                 onOpenNotifAccess = onOpenNotifAccess,
+                onOpenNotifAppPicker = { showNotifAppPicker = true },
                 onOpenAccessibilitySettings = onOpenAccessibilitySettings,
                 onOpenDndAccess = onOpenDndAccess,
                 onRequestBatteryUnrestricted = onRequestBatteryUnrestricted,
@@ -1067,11 +1094,14 @@ private fun SetupTab(
     padding: PaddingValues,
     onRequestRuntimePerms: () -> Unit,
     onOpenNotifAccess: () -> Unit,
+    onOpenNotifAppPicker: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
     onOpenDndAccess: () -> Unit,
     onRequestBatteryUnrestricted: () -> Unit,
 ) {
     val ctx = LocalContext.current
+    LaunchedEffect(Unit) { NotificationFilterStore.ensureLoaded(ctx) }
+    val notifFilter by NotificationFilterStore.stateFlow.collectAsState()
     val pm = ctx.getSystemService(PowerManager::class.java)
     val batteryUnrestricted = pm?.isIgnoringBatteryOptimizations(ctx.packageName) == true
     val nm = ctx.getSystemService(NotificationManager::class.java)
@@ -1132,10 +1162,45 @@ private fun SetupTab(
             PermissionRow(
                 icon = Icons.Rounded.NotificationsActive,
                 title = "Notification & Inline Reply Bridge",
-                subtitle = "Mirror WhatsApp/SMS alerts to GNOME and reply inline",
+                subtitle = "Mirror phone alerts to your desktop & laptop and reply inline",
                 granted = notifBridgeGranted,
                 onClick = onOpenNotifAccess,
             )
+        }
+        item {
+            Card(
+                onClick = onOpenNotifAppPicker,
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier.padding(15.dp).fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Icon(Icons.Rounded.Tune, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            "Notification App Filter",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            "Choose which apps mirror to your desktop & laptop • ${notifFilter.summaryText()}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    FilledTonalButton(
+                        onClick = onOpenNotifAppPicker,
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Text("Apps")
+                    }
+                }
+            }
         }
         item {
             PermissionRow(
@@ -1274,6 +1339,269 @@ private fun PermissionRow(
             } else {
                 FilledTonalButton(onClick = onClick, shape = RoundedCornerShape(12.dp)) {
                     Text("Enable")
+                }
+            }
+        }
+    }
+}
+
+private data class InstalledAppItem(
+    val packageName: String,
+    val label: String,
+    val isSystem: Boolean,
+    val icon: ImageBitmap?,
+)
+
+@Composable
+private fun NotificationAppsScreen(onBack: () -> Unit) {
+    BackHandler(onBack = onBack)
+
+    val ctx = LocalContext.current
+    LaunchedEffect(Unit) { NotificationFilterStore.ensureLoaded(ctx) }
+    val filter by NotificationFilterStore.stateFlow.collectAsState()
+
+    var searchQuery by remember { mutableStateOf("") }
+    var showSystemApps by remember { mutableStateOf(false) }
+    var loading by remember { mutableStateOf(true) }
+    var allApps by remember { mutableStateOf<List<InstalledAppItem>>(emptyList()) }
+
+    LaunchedEffect(Unit) {
+        val loaded = withContext(Dispatchers.IO) {
+            val pm = ctx.packageManager
+            val selfPkg = ctx.packageName
+            val launcherPkgs = runCatching {
+                val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                pm.queryIntentActivities(intent, 0).map { it.activityInfo.packageName }.toSet()
+            }.getOrDefault(emptySet())
+
+            val installed = runCatching {
+                pm.getInstalledApplications(PackageManager.GET_META_DATA)
+            }.getOrDefault(emptyList())
+
+            installed
+                .filter { it.packageName != selfPkg }
+                .mapNotNull { info ->
+                    val isSysFlag = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0 &&
+                        (info.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0
+                    val hasLauncher = info.packageName in launcherPkgs
+                    // Keep all launcher apps as non-system user-facing apps; background system services go under "System Apps"
+                    val isSystemOnly = isSysFlag && !hasLauncher
+                    val label = runCatching { pm.getApplicationLabel(info).toString().trim() }
+                        .getOrDefault(info.packageName)
+                        .ifEmpty { info.packageName }
+                    val bmp = runCatching {
+                        pm.getApplicationIcon(info).toBitmap(width = 72, height = 72).asImageBitmap()
+                    }.getOrNull()
+                    InstalledAppItem(
+                        packageName = info.packageName,
+                        label = label,
+                        isSystem = isSystemOnly,
+                        icon = bmp,
+                    )
+                }
+                .distinctBy { it.packageName }
+                .sortedWith(compareBy<InstalledAppItem> { it.label.lowercase() }.thenBy { it.packageName })
+        }
+        allApps = loaded
+        loading = false
+    }
+
+    val visibleApps = remember(allApps, searchQuery, showSystemApps, filter) {
+        val q = searchQuery.trim().lowercase()
+        allApps.filter { app ->
+            (showSystemApps || !app.isSystem || (filter.mode == NotificationFilterMode.ONLY_SELECTED && app.packageName in filter.allowedPackages)) &&
+                (q.isEmpty() || app.label.lowercase().contains(q) || app.packageName.lowercase().contains(q))
+        }
+    }
+
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            // Top bar
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                IconButton(onClick = onBack) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "Notification Apps",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        filter.summaryText(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFF2DD4BF),
+                    )
+                }
+            }
+
+            // Search bar
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = { Text("Search apps (e.g. WhatsApp, Gmail…)") },
+                leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                trailingIcon = {
+                    if (searchQuery.isNotEmpty()) {
+                        IconButton(onClick = { searchQuery = "" }) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Clear search")
+                        }
+                    }
+                },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            // Mode selector chips: All Except Muted vs Only Selected
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FilterChip(
+                    selected = filter.mode == NotificationFilterMode.ALL_EXCEPT_BLOCKED,
+                    onClick = { NotificationFilterStore.setMode(ctx, NotificationFilterMode.ALL_EXCEPT_BLOCKED) },
+                    label = { Text("All Except Muted") },
+                    modifier = Modifier.weight(1f),
+                )
+                FilterChip(
+                    selected = filter.mode == NotificationFilterMode.ONLY_SELECTED,
+                    onClick = { NotificationFilterStore.setMode(ctx, NotificationFilterMode.ONLY_SELECTED) },
+                    label = { Text("Only Selected") },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+
+            // Quick actions: Allow All / Mute All / Show System Apps
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                FilledTonalButton(
+                    onClick = { NotificationFilterStore.allowAll(ctx) },
+                    shape = RoundedCornerShape(11.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Text("Allow All", style = MaterialTheme.typography.labelMedium)
+                }
+                OutlinedButton(
+                    onClick = { NotificationFilterStore.muteAll(ctx) },
+                    shape = RoundedCornerShape(11.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Text("Mute All", style = MaterialTheme.typography.labelMedium)
+                }
+                Spacer(Modifier.weight(1f))
+                FilterChip(
+                    selected = showSystemApps,
+                    onClick = { showSystemApps = !showSystemApps },
+                    label = { Text("System", style = MaterialTheme.typography.labelMedium) },
+                )
+            }
+
+            if (loading) {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                        Text(
+                            "Loading installed apps…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = PaddingValues(bottom = 20.dp),
+                ) {
+                    items(visibleApps, key = { it.packageName }) { app ->
+                        val allowed = filter.isPackageAllowed(app.packageName)
+                        Card(
+                            shape = RoundedCornerShape(16.dp),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    NotificationFilterStore.setAppAllowed(ctx, app.packageName, !allowed)
+                                },
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                if (app.icon != null) {
+                                    Image(
+                                        bitmap = app.icon,
+                                        contentDescription = app.label,
+                                        modifier = Modifier
+                                            .size(38.dp)
+                                            .clip(RoundedCornerShape(10.dp)),
+                                    )
+                                } else {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(38.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(Color(0xFF27272B)),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.Apps,
+                                            contentDescription = null,
+                                            tint = Color(0xFF2DD4BF),
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                    }
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        app.label,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        app.packageName,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Switch(
+                                    checked = allowed,
+                                    onCheckedChange = { checked ->
+                                        NotificationFilterStore.setAppAllowed(ctx, app.packageName, checked)
+                                    },
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }

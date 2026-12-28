@@ -32,6 +32,7 @@ class WeaveNotificationListener : NotificationListenerService() {
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
         if (sbn.packageName == packageName || sbn.isOngoing) return
+        if (!NotificationFilterStore.isAppAllowed(this, sbn.packageName)) return
         val extras = sbn.notification.extras ?: return
         val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
         val body = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
@@ -56,6 +57,7 @@ class WeaveNotificationListener : NotificationListenerService() {
 
     override fun onNotificationRemoved(sbn: StatusBarNotification) {
         replyCache.remove(sbn.key)
+        if (!NotificationFilterStore.isAppAllowed(this, sbn.packageName)) return
         WeaveService.instance?.broadcastNotificationDismiss(sbn.key)
     }
 
