@@ -168,7 +168,7 @@ pub async fn apply_linux_update(repo: &str) -> Result<String> {
     let bin_dir = home.join(".local/bin");
     tokio::fs::create_dir_all(&bin_dir).await?;
 
-    for bin in ["weaved", "weave", "weave-settings", "weave-control"] {
+    for bin in ["weaved", "weave", "weave-settings", "weave-control", "weave-airdrop"] {
         let src = extract_dir.join("bin").join(bin);
         if src.is_file() {
             let dst = bin_dir.join(bin);
@@ -263,6 +263,35 @@ pub async fn apply_linux_update(repo: &str) -> Result<String> {
             .status()
             .await;
     }
+    // Update Dolphin right-click AirDrop Service Menu
+    let kio_src = extract_dir.join("kio/weave-airdrop.desktop");
+    if kio_src.is_file() {
+        let kio_dir = home.join(".local/share/kio/servicemenus");
+        let _ = tokio::fs::create_dir_all(&kio_dir).await;
+        if let Ok(mut content) = tokio::fs::read_to_string(&kio_src).await {
+            let local_weave = bin_dir.join("weave");
+            if local_weave.is_file() {
+                content = content.replace(
+                    "Exec=weave send",
+                    &format!("Exec={} send", local_weave.display()),
+                );
+            }
+            if installed_icon_path.is_file() {
+                content = content.replace(
+                    "Icon=org.weave",
+                    &format!("Icon={}", installed_icon_path.display()),
+                );
+            }
+            let dst = kio_dir.join("weave-airdrop.desktop");
+            let _ = tokio::fs::write(&dst, content).await;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+    }
+
     for script in ["setup-camera-module.sh", "setup-login-control.sh"] {
         let script_src = extract_dir.join("scripts").join(script);
         if script_src.is_file() {

@@ -6,5 +6,5 @@ X-KDE-Priority=TopLevel
 
 [Desktop Action SendViaWeave]
 Name=Send via Weave AirDrop
-Icon=mail-send-symbolic
-Exec=weave send %f --auto
+Icon=org.weave
+Exec=weave send --auto %F

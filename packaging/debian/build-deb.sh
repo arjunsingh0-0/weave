@@ -34,6 +34,7 @@ install -m 755 "$ROOT_DIR/target/release/weaved" "$STAGE/data/usr/bin/weaved"
 install -m 755 "$ROOT_DIR/target/release/weave" "$STAGE/data/usr/bin/weave"
 install -m 755 "$ROOT_DIR/apps/weave-settings/weave-settings" "$STAGE/data/usr/bin/weave-settings"
 install -m 755 "$ROOT_DIR/apps/weave-control/weave-control" "$STAGE/data/usr/bin/weave-control"
+install -m 755 "$ROOT_DIR/apps/weave-airdrop/weave-airdrop" "$STAGE/data/usr/bin/weave-airdrop"
 install -m 644 "$ROOT_DIR/apps/weave-settings/org.weave.Settings.desktop" \
   "$STAGE/data/usr/share/applications/org.weave.Settings.desktop"
 install -m 644 "$ROOT_DIR/assets/icons/org.weave.svg" \

@@ -100,12 +100,13 @@ enum Commands {
     Reject { device: String },
     /// Unpair and remove trust for a device
     Unpair { device: String },
-    /// Send a file via encrypted AirDrop to a paired device
+    /// Send one or more files via encrypted AirDrop to a paired device
     Send {
-        file: PathBuf,
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
         #[arg(long, short = 't')]
         to: Option<String>,
-        /// Automatically pick connected peer (or show a KDE/GNOME chooser if multiple peers are online)
+        /// Open the Weave AirDrop device picker (or pick the sole online peer in headless mode)
         #[arg(long, default_value_t = false)]
         auto: bool,
     },
@@ -306,18 +307,44 @@ async fn main() -> Result<()> {
             proxy.unpair(&id).await?;
             println!("Unpaired device {id}");
         }
-        Commands::Send { file, to, auto } => {
-            let abs = std::fs::canonicalize(&file)
-                .with_context(|| format!("file not found: {}", file.display()))?;
+        Commands::Send { files, to, auto } => {
+            let mut abs_files = Vec::with_capacity(files.len());
+            let mut total_bytes: u64 = 0;
+            for f in &files {
+                let abs = std::fs::canonicalize(f)
+                    .with_context(|| format!("file not found: {}", f.display()))?;
+                if let Ok(meta) = std::fs::metadata(&abs) {
+                    total_bytes = total_bytes.saturating_add(meta.len());
+                }
+                abs_files.push(abs);
+            }
+            let summary = format_files_summary(&abs_files, total_bytes);
             let id = if let Some(target) = to {
                 resolve_device_id(&proxy, &target).await?
             } else if auto {
-                pick_connected_peer_auto(&proxy).await?
+                pick_connected_peer_auto(&proxy, &summary).await?
             } else {
                 return Err(anyhow!("specify --to <device> or --auto"));
             };
-            let tid = proxy.send_file(&id, &abs.to_string_lossy()).await?;
-            println!("Offered {} to {} (transfer {})", abs.display(), id, tid);
+            let peer_name = lookup_peer_name(&proxy, &id)
+                .await
+                .unwrap_or_else(|| id.clone());
+            for abs in &abs_files {
+                let tid = proxy.send_file(&id, &abs.to_string_lossy()).await?;
+                println!("Offered {} to {} (transfer {})", abs.display(), peer_name, tid);
+            }
+            if auto && has_gui_session() {
+                let _ = std::process::Command::new("notify-send")
+                    .args([
+                        "-a",
+                        "Weave AirDrop",
+                        "-i",
+                        "org.weave",
+                        "Weave AirDrop",
+                        &format!("Sending {summary} to {peer_name}"),
+                    ])
+                    .spawn();
+            }
         }
         Commands::Clip { text, image } => {
             if let Some(img_path) = image {
@@ -425,7 +452,7 @@ async fn main() -> Result<()> {
             "start" => {
                 let target = match device {
                     Some(d) => resolve_device_id(&proxy, &d).await?,
-                    None => pick_connected_peer_auto(&proxy).await?,
+                    None => pick_connected_peer_auto(&proxy, "Choose a Weave device").await?,
                 };
                 let dir_arg = if direction == "receive" || direction == "receive_from_peer" {
                     "receive_from_peer"
@@ -497,40 +524,155 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn pick_connected_peer_auto(proxy: &WeaveDaemonProxy<'_>) -> Result<String> {
+fn has_gui_session() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some()
+}
+
+fn format_human_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.1} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.0} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_files_summary(files: &[PathBuf], total_bytes: u64) -> String {
+    let size = format_human_bytes(total_bytes);
+    if files.len() == 1 {
+        let name = files[0]
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file");
+        format!("{name} • {size}")
+    } else {
+        format!("{} files • {size}", files.len())
+    }
+}
+
+async fn lookup_peer_name(proxy: &WeaveDaemonProxy<'_>, device_id: &str) -> Option<String> {
+    let raw = proxy.list_devices().await.ok()?;
+    let peers: Vec<PeerSummary> = serde_json::from_str(&raw).ok()?;
+    peers
+        .into_iter()
+        .find(|p| p.device_id == device_id)
+        .map(|p| p.device_name)
+}
+
+fn find_weave_airdrop_bin() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("weave-airdrop");
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let local = PathBuf::from(home).join(".local/bin/weave-airdrop");
+        if local.is_file() {
+            return Some(local);
+        }
+    }
+    let usr = PathBuf::from("/usr/bin/weave-airdrop");
+    if usr.is_file() {
+        return Some(usr);
+    }
+    None
+}
+
+async fn pick_connected_peer_auto(proxy: &WeaveDaemonProxy<'_>, summary: &str) -> Result<String> {
+    // 1. In a desktop GUI session, ALWAYS open our native Titanium & Mint AirDrop picker sheet
+    //    so you confirm the target device (and see offline devices if your phone is asleep!).
+    if has_gui_session() {
+        if let Some(picker) = find_weave_airdrop_bin() {
+            if let Ok(out) = std::process::Command::new(&picker)
+                .args(["--summary", summary])
+                .output()
+            {
+                if out.status.success() {
+                    let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !chosen.is_empty() {
+                        return Ok(chosen);
+                    }
+                }
+                return Err(anyhow!("cancelled by user"));
+            }
+        }
+    }
+
     let raw = proxy.list_devices().await?;
     let peers: Vec<PeerSummary> = serde_json::from_str(&raw)?;
     let online: Vec<PeerSummary> = peers
         .into_iter()
         .filter(|p| p.connected && p.trusted)
         .collect();
-    match online.len() {
-        0 => Err(anyhow!("no connected paired devices available")),
-        1 => Ok(online[0].device_id.clone()),
-        _ => {
-            // Show native KDE kdialog picker if available, else pick first connected peer
-            let mut args = vec![
-                "--title".to_string(),
-                "Weave AirDrop".to_string(),
-                "--menu".to_string(),
-                "Choose a Weave device:".to_string(),
-            ];
-            for p in &online {
-                args.push(p.device_id.clone());
-                args.push(format!("{} ({})", p.device_name, p.os_name));
-            }
-            if let Ok(out) = std::process::Command::new("kdialog").args(&args).output() {
-                if out.status.success() {
-                    let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    if !chosen.is_empty() {
-                        return Ok(chosen);
-                    }
-                } else {
-                    return Err(anyhow!("cancelled by user"));
+    if online.is_empty() {
+        return Err(anyhow!("no connected paired devices available"));
+    }
+
+    // 2. Fallback GUI dialogs if `weave-airdrop` isn't installed yet: try `kdialog`, then `zenity`
+    if has_gui_session() {
+        let mut kd_args = vec![
+            "--title".to_string(),
+            "Weave AirDrop".to_string(),
+            "--menu".to_string(),
+            format!("Send {summary} to:"),
+        ];
+        for p in &online {
+            kd_args.push(p.device_id.clone());
+            kd_args.push(format!("{} ({})", p.device_name, p.os_name));
+        }
+        if let Ok(out) = std::process::Command::new("kdialog").args(&kd_args).output() {
+            if out.status.success() {
+                let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !chosen.is_empty() {
+                    return Ok(chosen);
                 }
             }
-            Ok(online[0].device_id.clone())
+            return Err(anyhow!("cancelled by user"));
         }
+
+        let mut zen_args = vec![
+            "--list".to_string(),
+            "--title=Weave AirDrop".to_string(),
+            format!("--text=Send {summary} to:"),
+            "--column=ID".to_string(),
+            "--column=Device".to_string(),
+            "--hide-column=1".to_string(),
+            "--print-column=1".to_string(),
+            "--width=420".to_string(),
+            "--height=300".to_string(),
+        ];
+        for p in &online {
+            zen_args.push(p.device_id.clone());
+            zen_args.push(format!("{} ({})", p.device_name, p.os_name));
+        }
+        if let Ok(out) = std::process::Command::new("zenity").args(&zen_args).output() {
+            if out.status.success() {
+                let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !chosen.is_empty() {
+                    return Ok(chosen);
+                }
+            }
+            return Err(anyhow!("cancelled by user"));
+        }
+    }
+
+    // 3. Headless fallback (no GUI display)
+    if online.len() == 1 {
+        Ok(online[0].device_id.clone())
+    } else {
+        Err(anyhow!(
+            "multiple connected devices online — specify `--to <device>`"
+        ))
     }
 }
 

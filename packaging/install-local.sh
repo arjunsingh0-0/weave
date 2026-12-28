@@ -12,6 +12,7 @@ install -m 755 "$ROOT_DIR/target/release/weaved" "$HOME/.local/bin/weaved"
 install -m 755 "$ROOT_DIR/target/release/weave" "$HOME/.local/bin/weave"
 install -m 755 "$ROOT_DIR/apps/weave-settings/weave-settings" "$HOME/.local/bin/weave-settings"
 install -m 755 "$ROOT_DIR/apps/weave-control/weave-control" "$HOME/.local/bin/weave-control"
+install -m 755 "$ROOT_DIR/apps/weave-airdrop/weave-airdrop" "$HOME/.local/bin/weave-airdrop"
 
 echo "▶ Installing desktop entry & Tri-Mesh Knot icons..."
 mkdir -p "$HOME/.local/share/applications" "$HOME/.local/share/icons/hicolor/scalable/apps" "$HOME/.local/share/pixmaps"

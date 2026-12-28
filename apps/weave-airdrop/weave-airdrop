@@ -1,0 +1,422 @@
+#!/usr/bin/env -S gjs -m
+// Weave AirDrop — Native Titanium & Mint Device Picker Sheet (GTK4 + Libadwaita)
+// Usage: weave-airdrop [--summary "wallpaper.jpg • 1.1 MB"]
+// Prints the chosen device_id to stdout and exits 0; exits 1 if cancelled.
+
+import System from 'system';
+import Adw from 'gi://Adw?version=1';
+import Gdk from 'gi://Gdk?version=4.0';
+import GdkPixbuf from 'gi://GdkPixbuf';
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+import Gtk from 'gi://Gtk?version=4.0';
+import Pango from 'gi://Pango';
+
+const BUS_NAME = 'org.weave.Daemon1';
+const OBJECT_PATH = '/org/weave/Daemon1';
+const IFACE_XML = `
+<node>
+  <interface name="org.weave.Daemon1">
+    <method name="ListDevices"><arg type="s" direction="out"/></method>
+  </interface>
+</node>
+`;
+const WeaveProxy = Gio.DBusProxy.makeProxyWrapper(IFACE_XML);
+
+const SVG_PATHS = {
+    weave: `<circle cx="12" cy="8.2" r="4.3"/><circle cx="8.4" cy="14.4" r="4.3" stroke-opacity="0.82"/><circle cx="15.6" cy="14.4" r="4.3" stroke-opacity="0.58"/>`,
+    phone: `<rect x="6" y="2" width="12" height="20" rx="2.5"/><line x1="12" y1="18" x2="12.01" y2="18"/>`,
+    desktop: `<rect x="2" y="3" width="20" height="14" rx="2.5"/><path d="M8 21h8M12 17v4"/>`,
+    laptop: `<rect x="3" y="4" width="18" height="12" rx="2"/><line x1="2" y1="20" x2="22" y2="20"/>`,
+    send: `<line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/>`,
+};
+
+const _enc = new TextEncoder();
+function svgIcon(name, size = 20, color = '#F4F4F6', strokeWidth = 1.9) {
+    const body = SVG_PATHS[name] || SVG_PATHS.weave;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${size * 2}" height="${size * 2}" viewBox="0 0 24 24" fill="none" stroke="${color}" stroke-width="${strokeWidth}" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`;
+    const bytes = new GLib.Bytes(_enc.encode(svg));
+    const stream = Gio.MemoryInputStream.new_from_bytes(bytes);
+    const pb = GdkPixbuf.Pixbuf.new_from_stream_at_scale(stream, size * 2, size * 2, true, null);
+    const pic = Gtk.Picture.new_for_paintable(Gdk.Texture.new_for_pixbuf(pb));
+    pic.set_size_request(size, size);
+    pic.set_can_shrink(false);
+    pic.set_halign(Gtk.Align.CENTER);
+    pic.set_valign(Gtk.Align.CENTER);
+    return pic;
+}
+
+const CSS = `
+window.airdrop-win {
+    background-color: #131315;
+    color: #F4F4F6;
+}
+.airdrop-header {
+    background-color: #18181B;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+    padding: 16px 18px 14px 18px;
+}
+.brand-badge {
+    background: linear-gradient(135deg, #14B8A6, #0D9488);
+    border-radius: 11px;
+    min-width: 38px;
+    min-height: 38px;
+}
+.title-lg {
+    font-size: 16px;
+    font-weight: 700;
+    color: #F4F4F6;
+}
+.file-pill {
+    font-size: 12px;
+    color: #9A9AA6;
+    margin-top: 2px;
+}
+.section-lbl {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.6px;
+    color: #7E7E8A;
+    margin-top: 4px;
+    margin-bottom: 4px;
+}
+button.device-card {
+    background-color: #1E1E22;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 12px;
+    padding: 12px 14px;
+    transition: all 140ms ease;
+}
+button.device-card:hover, button.device-card:focus {
+    background-color: #24242A;
+    border-color: rgba(20, 184, 166, 0.65);
+}
+button.device-card:active {
+    background-color: rgba(20, 184, 166, 0.16);
+}
+.device-icon-tile {
+    background-color: rgba(20, 184, 166, 0.14);
+    border: 1px solid rgba(20, 184, 166, 0.28);
+    border-radius: 10px;
+    min-width: 38px;
+    min-height: 38px;
+}
+.device-icon-tile-off {
+    background-color: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 10px;
+    min-width: 38px;
+    min-height: 38px;
+}
+.device-name {
+    font-size: 14px;
+    font-weight: 600;
+    color: #F4F4F6;
+}
+.device-sub {
+    font-size: 11.5px;
+    color: #9A9AA6;
+}
+.send-pill {
+    background-color: #14B8A6;
+    color: #091413;
+    font-size: 12px;
+    font-weight: 700;
+    border-radius: 999px;
+    padding: 5px 12px;
+}
+.offline-row {
+    background-color: #18181C;
+    border: 1px solid rgba(255, 255, 255, 0.05);
+    border-radius: 11px;
+    padding: 10px 14px;
+    opacity: 0.55;
+}
+.empty-box {
+    background-color: #1A1A1F;
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 12px;
+    padding: 20px 16px;
+}
+button.cancel-btn {
+    background-color: #232329;
+    color: #D4D4DC;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 9px;
+    padding: 7px 16px;
+    font-weight: 600;
+    font-size: 12.5px;
+}
+button.cancel-btn:hover {
+    background-color: #2C2C34;
+}
+`;
+
+// Parse CLI arguments (--summary "...")
+let fileSummary = 'Choose a nearby Weave device';
+for (let i = 0; i < ARGV.length; i++) {
+    if (ARGV[i] === '--summary' && i + 1 < ARGV.length) {
+        fileSummary = ARGV[i + 1];
+        i++;
+    }
+}
+
+let chosenDeviceId = null;
+let refreshSourceId = 0;
+
+const app = new Adw.Application({
+    application_id: 'org.weave.AirDropPicker',
+    flags: Gio.ApplicationFlags.NON_UNIQUE,
+});
+
+app.connect('activate', () => {
+    Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK);
+
+    const provider = new Gtk.CssProvider();
+    provider.load_from_string(CSS);
+    Gtk.StyleContext.add_provider_for_display(
+        Gdk.Display.get_default(),
+        provider,
+        Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+
+    const win = new Adw.ApplicationWindow({
+        application: app,
+        title: 'Weave AirDrop',
+        default_width: 400,
+        resizable: false,
+    });
+    win.add_css_class('airdrop-win');
+
+    // Escape key cancels cleanly
+    const keyCtrl = new Gtk.EventControllerKey();
+    keyCtrl.connect('key-pressed', (_ctrl, keyval) => {
+        if (keyval === Gdk.KEY_Escape) {
+            win.close();
+            return true;
+        }
+        return false;
+    });
+    win.add_controller(keyCtrl);
+
+    const rootBox = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 0 });
+    win.set_content(rootBox);
+
+    // Header
+    const header = new Gtk.Box({ orientation: Gtk.Orientation.HORIZONTAL, spacing: 12 });
+    header.add_css_class('airdrop-header');
+
+    const badge = new Gtk.Box({ halign: Gtk.Align.CENTER, valign: Gtk.Align.CENTER });
+    badge.add_css_class('brand-badge');
+    badge.append(svgIcon('weave', 20, '#FFFFFF', 2.2));
+    header.append(badge);
+
+    const titleCol = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 1, hexpand: true, valign: Gtk.Align.CENTER });
+    const titleLbl = new Gtk.Label({ label: 'Weave AirDrop', halign: Gtk.Align.START });
+    titleLbl.add_css_class('title-lg');
+    const subLbl = new Gtk.Label({
+        label: fileSummary,
+        halign: Gtk.Align.START,
+        ellipsize: Pango.EllipsizeMode.MIDDLE,
+        max_width_chars: 38,
+    });
+    subLbl.add_css_class('file-pill');
+    titleCol.append(titleLbl);
+    titleCol.append(subLbl);
+    header.append(titleCol);
+    rootBox.append(header);
+
+    // Body
+    const body = new Gtk.Box({
+        orientation: Gtk.Orientation.VERTICAL,
+        spacing: 10,
+        margin_top: 14,
+        margin_bottom: 14,
+        margin_start: 16,
+        margin_end: 16,
+    });
+    rootBox.append(body);
+
+    const listBox = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 8 });
+    body.append(listBox);
+
+    // Footer
+    const footer = new Gtk.Box({
+        orientation: Gtk.Orientation.HORIZONTAL,
+        spacing: 8,
+        margin_top: 4,
+    });
+    const hintLbl = new Gtk.Label({
+        label: 'Encrypted E2EE • Auto-refreshing',
+        halign: Gtk.Align.START,
+        hexpand: true,
+    });
+    hintLbl.add_css_class('device-sub');
+    const cancelBtn = new Gtk.Button({ label: 'Cancel' });
+    cancelBtn.add_css_class('cancel-btn');
+    cancelBtn.connect('clicked', () => win.close());
+    footer.append(hintLbl);
+    footer.append(cancelBtn);
+    body.append(footer);
+
+    let proxy = null;
+    try {
+        proxy = new WeaveProxy(Gio.DBus.session, BUS_NAME, OBJECT_PATH);
+    } catch (_e) {
+        proxy = null;
+    }
+
+    let lastSignature = '';
+
+    function iconKindFor(dev) {
+        const k = (dev.kind || '').toLowerCase();
+        const os = (dev.os_name || '').toLowerCase();
+        if (k === 'phone' || os.includes('android') || os.includes('ios')) return 'phone';
+        if (k === 'laptop' || (dev.battery_percent !== null && dev.battery_percent !== undefined)) return 'laptop';
+        return 'desktop';
+    }
+
+    function renderDevices() {
+        let peers = [];
+        if (proxy) {
+            try {
+                const [raw] = proxy.ListDevicesSync();
+                peers = JSON.parse(raw) || [];
+            } catch (_e) {
+                peers = [];
+            }
+        }
+        const trusted = peers.filter(p => p.trusted);
+        const online = trusted.filter(p => p.connected);
+        const offline = trusted.filter(p => !p.connected);
+
+        // Sort phones first if mixed, or preserve stable alphabetical order
+        online.sort((a, b) => a.device_name.localeCompare(b.device_name));
+        offline.sort((a, b) => a.device_name.localeCompare(b.device_name));
+
+        const sig = JSON.stringify(trusted.map(d => [d.device_id, d.device_name, d.connected, d.battery_percent]));
+        if (sig === lastSignature) return;
+        lastSignature = sig;
+
+        let child = listBox.get_first_child();
+        while (child) {
+            const next = child.get_next_sibling();
+            listBox.remove(child);
+            child = next;
+        }
+
+        const onlineHdr = new Gtk.Label({
+            label: online.length > 0 ? `READY NEARBY (${online.length})` : 'NO CONNECTED DEVICES',
+            halign: Gtk.Align.START,
+        });
+        onlineHdr.add_css_class('section-lbl');
+        listBox.append(onlineHdr);
+
+        if (online.length === 0) {
+            const empty = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 4 });
+            empty.add_css_class('empty-box');
+            const l1 = new Gtk.Label({ label: 'Waiting for a trusted device to come online…', halign: Gtk.Align.CENTER });
+            l1.add_css_class('device-name');
+            const l2 = new Gtk.Label({ label: 'Wake your phone or other PC and it will appear automatically.', halign: Gtk.Align.CENTER });
+            l2.add_css_class('device-sub');
+            empty.append(l1);
+            empty.append(l2);
+            listBox.append(empty);
+        } else {
+            for (const dev of online) {
+                const btn = new Gtk.Button();
+                btn.add_css_class('device-card');
+
+                const row = new Gtk.Box({ orientation: Gtk.Orientation.HORIZONTAL, spacing: 12, valign: Gtk.Align.CENTER });
+
+                const tile = new Gtk.Box({ halign: Gtk.Align.CENTER, valign: Gtk.Align.CENTER });
+                tile.add_css_class('device-icon-tile');
+                tile.append(svgIcon(iconKindFor(dev), 19, '#2DD4BF', 1.9));
+                row.append(tile);
+
+                const info = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2, hexpand: true, valign: Gtk.Align.CENTER });
+                const nm = new Gtk.Label({
+                    label: dev.device_name,
+                    halign: Gtk.Align.START,
+                    ellipsize: Pango.EllipsizeMode.END,
+                });
+                nm.add_css_class('device-name');
+                const bat = (dev.battery_percent !== null && dev.battery_percent !== undefined)
+                    ? ` • ${dev.battery_percent}%`
+                    : '';
+                const sub = new Gtk.Label({
+                    label: `${dev.os_name || 'Weave'}${bat} • Ready`,
+                    halign: Gtk.Align.START,
+                    ellipsize: Pango.EllipsizeMode.END,
+                });
+                sub.add_css_class('device-sub');
+                info.append(nm);
+                info.append(sub);
+                row.append(info);
+
+                const pill = new Gtk.Label({ label: 'Send', valign: Gtk.Align.CENTER });
+                pill.add_css_class('send-pill');
+                row.append(pill);
+
+                btn.set_child(row);
+                btn.connect('clicked', () => {
+                    chosenDeviceId = dev.device_id;
+                    win.close();
+                });
+                listBox.append(btn);
+            }
+        }
+
+        if (offline.length > 0) {
+            const offHdr = new Gtk.Label({ label: 'OFFLINE', halign: Gtk.Align.START });
+            offHdr.add_css_class('section-lbl');
+            offHdr.set_margin_top(6);
+            listBox.append(offHdr);
+
+            for (const dev of offline) {
+                const row = new Gtk.Box({ orientation: Gtk.Orientation.HORIZONTAL, spacing: 12, valign: Gtk.Align.CENTER });
+                row.add_css_class('offline-row');
+
+                const tile = new Gtk.Box({ halign: Gtk.Align.CENTER, valign: Gtk.Align.CENTER });
+                tile.add_css_class('device-icon-tile-off');
+                tile.append(svgIcon(iconKindFor(dev), 18, '#8E8E9A', 1.8));
+                row.append(tile);
+
+                const info = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 1, hexpand: true });
+                const nm = new Gtk.Label({ label: dev.device_name, halign: Gtk.Align.START, ellipsize: Pango.EllipsizeMode.END });
+                nm.add_css_class('device-name');
+                const sub = new Gtk.Label({ label: `${dev.os_name || 'Weave'} • Offline — wake to send`, halign: Gtk.Align.START });
+                sub.add_css_class('device-sub');
+                info.append(nm);
+                info.append(sub);
+                row.append(info);
+                listBox.append(row);
+            }
+        }
+    }
+
+    renderDevices();
+    refreshSourceId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 2, () => {
+        renderDevices();
+        return GLib.SOURCE_CONTINUE;
+    });
+
+    win.connect('close-request', () => {
+        if (refreshSourceId) {
+            GLib.source_remove(refreshSourceId);
+            refreshSourceId = 0;
+        }
+        return false;
+    });
+
+    win.present();
+});
+
+app.run([]);
+
+if (chosenDeviceId) {
+    print(chosenDeviceId);
+    System.exit(0);
+} else {
+    System.exit(1);
+}
