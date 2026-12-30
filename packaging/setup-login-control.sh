@@ -24,6 +24,14 @@ if [ ! -x "$WEAVED_BIN" ]; then
   exit 1
 fi
 
+# SELinux (Fedora) forbids system services from executing binaries in a home directory.
+if command -v getenforce >/dev/null 2>&1 && [ "$(getenforce)" != "Disabled" ]; then
+  install -D -m 755 "$WEAVED_BIN" /usr/local/bin/weaved-login
+  restorecon /usr/local/bin/weaved-login
+  WEAVED_BIN=/usr/local/bin/weaved-login
+  echo "▶ SELinux detected: using a system copy of weaved (re-run this script after updating Weave)"
+fi
+
 echo "▶ Enabling kernel uinput module + zero-popup user access for '$TARGET_USER' (UID $TARGET_UID)..."
 cat > /etc/modules-load.d/weave-uinput.conf <<'EOF'
 uinput

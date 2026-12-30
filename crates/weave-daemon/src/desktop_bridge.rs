@@ -1,12 +1,17 @@
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use futures_util::StreamExt;
 use std::collections::HashMap;
+use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 use zbus::Connection;
 use zbus::zvariant::Value;
 
+use crate::proc::output_timeout;
 use crate::state::{DaemonEvent, WeaveCore};
 
 #[derive(Debug, Clone)]
@@ -70,13 +75,24 @@ pub fn spawn_desktop_bridge(core: Arc<WeaveCore>) {
             info!("KDE Klipper Universal Clipboard watcher active");
 
             while stream.next().await.is_some() {
+                match clipboard_kind().await {
+                    ClipKind::Secret => continue,
+                    ClipKind::Image => {
+                        if let Some(png) = read_clipboard_png().await {
+                            let _ = c.push_clipboard_image_png(png).await;
+                        }
+                        continue;
+                    }
+                    ClipKind::Text => {}
+                }
                 let Ok(text) = klipper
                     .call::<_, _, String>("getClipboardContents", &())
                     .await
                 else {
                     continue;
                 };
-                if text.is_empty() {
+                // Klipper describes images as "▨ 800x600 32bpp"; never sync that placeholder.
+                if text.is_empty() || text.starts_with('▨') {
                     continue;
                 }
                 {
@@ -154,9 +170,12 @@ pub fn spawn_desktop_bridge(core: Arc<WeaveCore>) {
                 return;
             };
             let mut rx = c.events.subscribe();
+            let mut dnd_cookie: Option<u32> = None;
             loop {
-                let Ok(evt) = rx.recv().await else {
-                    continue;
+                let evt = match rx.recv().await {
+                    Ok(evt) => evt,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 };
                 match evt {
                     DaemonEvent::ClipboardReceived {
@@ -182,6 +201,23 @@ pub fn spawn_desktop_bridge(core: Arc<WeaveCore>) {
                             format!("Synced from {from_device_name}")
                         };
                         let _ = send_fdo_notification(&conn, "Weave Clipboard", &body, &[], &actions).await;
+                    }
+                    DaemonEvent::ClipboardImageReceived {
+                        from_device_name,
+                        mime_type,
+                        data_b64,
+                        ..
+                    } => match write_clipboard_image(&mime_type, &data_b64).await {
+                        Ok(()) => {
+                            let body = format!("Image synced from {from_device_name}");
+                            let _ = send_fdo_notification(&conn, "Weave Clipboard", &body, &[], &actions).await;
+                        }
+                        Err(e) => warn!("could not place synced image on the clipboard: {e}"),
+                    },
+                    DaemonEvent::DndChanged { enabled, .. } => {
+                        if let Err(e) = set_do_not_disturb(&conn, enabled, &mut dnd_cookie).await {
+                            warn!("could not sync Do Not Disturb: {e}");
+                        }
                     }
                     DaemonEvent::PairingRequested {
                         device_id,
@@ -335,6 +371,94 @@ pub fn spawn_desktop_bridge(core: Arc<WeaveCore>) {
     }
 }
 
+const CLIP_TIMEOUT: Duration = Duration::from_secs(3);
+/// Keeps the base64 + JSON encoded image inside the 8 MiB encrypted frame limit.
+const MAX_CLIP_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+enum ClipKind {
+    Text,
+    Image,
+    Secret,
+}
+
+fn classify_clipboard(types: &str) -> ClipKind {
+    let has = |pred: &dyn Fn(&str) -> bool| types.lines().any(|t| pred(t.trim()));
+    if has(&|t| t == "x-kde-passwordManagerHint") {
+        ClipKind::Secret
+    } else if has(&|t| t == "image/png") && !has(&|t| t.starts_with("text/plain")) {
+        ClipKind::Image
+    } else {
+        ClipKind::Text
+    }
+}
+
+async fn clipboard_kind() -> ClipKind {
+    match output_timeout("wl-paste", &["--list-types"], CLIP_TIMEOUT).await {
+        Ok(out) if out.status.success() => classify_clipboard(&String::from_utf8_lossy(&out.stdout)),
+        _ => ClipKind::Text,
+    }
+}
+
+async fn read_clipboard_png() -> Option<String> {
+    let out = output_timeout("wl-paste", &["--no-newline", "--type", "image/png"], CLIP_TIMEOUT)
+        .await
+        .ok()?;
+    if !out.status.success() || out.stdout.is_empty() {
+        return None;
+    }
+    if out.stdout.len() > MAX_CLIP_IMAGE_BYTES {
+        warn!("copied image is too large to sync ({} bytes)", out.stdout.len());
+        return None;
+    }
+    Some(B64.encode(&out.stdout))
+}
+
+async fn write_clipboard_image(mime: &str, data_b64: &str) -> anyhow::Result<()> {
+    let bytes = B64.decode(data_b64)?;
+    // wl-copy forks to keep serving the clipboard, so it must not inherit any pipe we wait on.
+    let mut child = Command::new("wl-copy")
+        .args(["--type", mime])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(&bytes).await?;
+    }
+    let status = tokio::time::timeout(CLIP_TIMEOUT, child.wait()).await??;
+    anyhow::ensure!(status.success(), "wl-copy exited with {status}");
+    Ok(())
+}
+
+/// Plasma's Do Not Disturb is an inhibition held by our D-Bus connection.
+async fn set_do_not_disturb(
+    conn: &Connection,
+    enabled: bool,
+    cookie: &mut Option<u32>,
+) -> Result<(), zbus::Error> {
+    let proxy = zbus::Proxy::new(
+        conn,
+        "org.freedesktop.Notifications",
+        "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications",
+    )
+    .await?;
+    if enabled && cookie.is_none() {
+        let hints: HashMap<&str, Value<'_>> = HashMap::new();
+        *cookie = Some(
+            proxy
+                .call("Inhibit", &("org.weave.Settings", "Focus synced from another device", hints))
+                .await?,
+        );
+    } else if !enabled {
+        if let Some(id) = cookie.take() {
+            proxy.call_method("UnInhibit", &(id,)).await?;
+        }
+    }
+    Ok(())
+}
+
 async fn send_fdo_notification(
     conn: &Connection,
     summary: &str,
@@ -422,5 +546,20 @@ pub fn ensure_dolphin_places_bookmark(mountpoint: &std::path::Path) {
         updated.push_str(&snippet);
         updated.push_str(&existing[pos..]);
         let _ = std::fs::write(&xbel_path, updated);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_types_are_classified() {
+        assert_eq!(classify_clipboard("text/plain;charset=utf-8\nUTF8_STRING\n"), ClipKind::Text);
+        assert_eq!(classify_clipboard("image/png\nimage/bmp\n"), ClipKind::Image);
+        // Office apps offer a picture next to the text; the text is what the user copied.
+        assert_eq!(classify_clipboard("text/plain\nimage/png\n"), ClipKind::Text);
+        assert_eq!(classify_clipboard("text/plain\nx-kde-passwordManagerHint\n"), ClipKind::Secret);
+        assert_eq!(classify_clipboard(""), ClipKind::Text);
     }
 }

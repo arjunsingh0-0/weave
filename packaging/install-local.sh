@@ -4,10 +4,28 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 echo "▶ Building Weave daemon (weaved) and CLI (weave)..."
-cargo build --release --offline --manifest-path "$ROOT_DIR/Cargo.toml"
+for tool in cargo gjs; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "ERROR: '$tool' is missing. Install the dependencies first:" >&2
+    echo "  Fedora:  sudo dnf install cargo rust gjs gtk4 libadwaita fuse3 wl-clipboard v4l-utils" >&2
+    echo "  Ubuntu:  sudo apt install cargo gjs gir1.2-adw-1 gir1.2-gtk-4.0 fuse3 wl-clipboard v4l-utils" >&2
+    echo "  Arch:    sudo pacman -S rust gjs gtk4 libadwaita fuse3 wl-clipboard v4l-utils" >&2
+    exit 1
+  fi
+done
+cargo build --release --locked --manifest-path "$ROOT_DIR/Cargo.toml"
 
 echo "▶ Installing binaries to ~/.local/bin..."
-mkdir -p "$HOME/.local/bin"
+mkdir -p "$HOME/.local/bin" "$HOME/.config/weave"
+# Record which release this checkout is based on, so auto-update only replaces this build with a
+# genuinely newer release instead of immediately overwriting it.
+if tag="$(git -C "$ROOT_DIR" describe --tags --abbrev=0 --match 'v*' 2>/dev/null)"; then
+  marker="$HOME/.config/weave/installed_release_tag"
+  current="$(cat "$marker" 2>/dev/null || true)"
+  if [[ "$(printf '%s\n%s\n' "$current" "$tag" | sort -V | tail -1)" == "$tag" ]]; then
+    printf '%s' "$tag" > "$marker"
+  fi
+fi
 install -m 755 "$ROOT_DIR/target/release/weaved" "$HOME/.local/bin/weaved"
 install -m 755 "$ROOT_DIR/target/release/weave" "$HOME/.local/bin/weave"
 install -m 755 "$ROOT_DIR/apps/weave-settings/weave-settings" "$HOME/.local/bin/weave-settings"
@@ -63,16 +81,25 @@ mkdir -p "$HOME/.local/share/nautilus-python/extensions"
 install -m 644 "$ROOT_DIR/integrations/nautilus/weave_nautilus.py" \
   "$HOME/.local/share/nautilus-python/extensions/weave_nautilus.py"
 
+print_firewall_hint() {
+  if command -v firewall-cmd >/dev/null 2>&1; then
+    # Fedora Workstation/KDE zones already allow ports 1025-65535; other zones need these.
+    echo "  3. Firewall (only if devices can't connect):  sudo firewall-cmd --permanent --add-port={42420/udp,42421/tcp,42422/tcp,42423/udp} && sudo firewall-cmd --reload"
+  else
+    echo "  3. Firewall (if UFW is active):  sudo ufw allow 42420/udp && sudo ufw allow 42421:42422/tcp && sudo ufw allow 42423/udp"
+  fi
+}
+
 echo ""
 echo "✓ Weave installed locally (KDE Plasma 6 + GNOME)!"
 echo "Next steps:"
 echo "  1. Start/restart daemon:  systemctl --user daemon-reload && systemctl --user enable --now weaved && systemctl --user restart weaved"
 if [[ "${XDG_CURRENT_DESKTOP:-}" == *KDE* ]]; then
   echo "  2. KDE Plasma 6 Widget:   Right-click System Tray → Configure System Tray → Entries → enable 'Weave Continuity' (or Add Widgets → Weave Continuity)"
-  echo "  3. Audio Relay firewall:  sudo ufw allow 42423/udp   (if UFW is active)"
+  print_firewall_hint
 else
   echo "  2. GNOME Extension:       gnome-extensions enable weave@weave.local   (re-login on Wayland if newly installed)"
-  echo "  3. Audio Relay firewall:  sudo ufw allow 42423/udp   (if UFW is active)"
+  print_firewall_hint
 fi
 echo "  4. Open settings:         weave-settings"
 echo "  5. Check status:          weave status"

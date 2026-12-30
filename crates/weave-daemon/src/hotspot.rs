@@ -1,6 +1,10 @@
 use anyhow::{Context, Result};
-use tokio::process::Command;
+use std::time::Duration;
 use tracing::{info, warn};
+
+use crate::proc::output_timeout;
+
+const NMCLI_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Connects or disconnects Linux NetworkManager Wi-Fi to a paired phone's Instant Hotspot.
 pub async fn connect_wifi_hotspot(ssid: &str, passphrase: &str) -> Result<()> {
@@ -8,13 +12,11 @@ pub async fn connect_wifi_hotspot(ssid: &str, passphrase: &str) -> Result<()> {
         return Ok(());
     }
     info!("connecting NetworkManager to Instant Hotspot SSID '{ssid}'");
-    let mut cmd = Command::new("nmcli");
-    cmd.args(["dev", "wifi", "connect", ssid]);
+    let mut args = vec!["dev", "wifi", "connect", ssid];
     if !passphrase.is_empty() {
-        cmd.args(["password", passphrase]);
+        args.extend(["password", passphrase]);
     }
-    let out = cmd
-        .output()
+    let out = output_timeout("nmcli", &args, NMCLI_TIMEOUT)
         .await
         .context("failed to execute nmcli for Instant Hotspot")?;
     if !out.status.success() {
@@ -28,8 +30,5 @@ pub async fn disconnect_wifi_hotspot(ssid: &str) {
     if ssid.is_empty() {
         return;
     }
-    let _ = Command::new("nmcli")
-        .args(["connection", "down", ssid])
-        .output()
-        .await;
+    let _ = output_timeout("nmcli", &["connection", "down", ssid], NMCLI_TIMEOUT).await;
 }

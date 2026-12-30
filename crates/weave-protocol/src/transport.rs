@@ -2,11 +2,12 @@ use anyhow::{Context, Result, anyhow};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use x25519_dalek::{EphemeralSecret, PublicKey as X25519PublicKey};
 
-use crate::crypto::{DeviceIdentity, SessionCipher, derive_sas_code, verify_signature};
+use crate::crypto::{DeviceIdentity, RxCipher, SessionCipher, TxCipher, derive_sas_code, verify_signature};
 use crate::message::{DeviceInfo, WeaveMessage};
 
 /// Maximum encrypted frame payload size (8 MiB) to guard against malformed frames.
@@ -38,7 +39,54 @@ pub struct EncryptedChannel {
     cipher: SessionCipher,
 }
 
+/// Writing half of an [`EncryptedChannel`].
+pub struct EncryptedSender {
+    stream: OwnedWriteHalf,
+    cipher: TxCipher,
+}
+
+impl EncryptedSender {
+    pub async fn send(&mut self, msg: &WeaveMessage) -> Result<()> {
+        let plain = serde_json::to_vec(msg).context("failed to serialize WeaveMessage")?;
+        let ct = self.cipher.encrypt(&plain)?;
+        write_frame(&mut self.stream, &ct).await
+    }
+}
+
+/// Reading half of an [`EncryptedChannel`].
+pub struct EncryptedReceiver {
+    stream: OwnedReadHalf,
+    cipher: RxCipher,
+}
+
+impl EncryptedReceiver {
+    /// NOT cancel-safe: dropping this future mid-frame loses bytes and desynchronises the stream,
+    /// so drive it from a dedicated read loop and never as a restarted `select!` branch.
+    pub async fn recv(&mut self) -> Result<Option<WeaveMessage>> {
+        let Some(ct) = read_frame(&mut self.stream).await? else {
+            return Ok(None);
+        };
+        let plain = self.cipher.decrypt(&ct)?;
+        let msg = serde_json::from_slice(&plain).context("failed to deserialize WeaveMessage")?;
+        Ok(Some(msg))
+    }
+}
+
 impl EncryptedChannel {
+    /// Splits into halves so a stalled write can never block reads (and vice versa).
+    pub fn into_split(self) -> (EncryptedSender, EncryptedReceiver) {
+        let (rd, wr) = self.stream.into_split();
+        let (tx, rx) = self.cipher.into_split();
+        (
+            EncryptedSender { stream: wr, cipher: tx },
+            EncryptedReceiver { stream: rd, cipher: rx },
+        )
+    }
+
+    pub fn tcp_stream(&self) -> &TcpStream {
+        &self.stream
+    }
+
     pub async fn send(&mut self, msg: &WeaveMessage) -> Result<()> {
         let plain = serde_json::to_vec(msg).context("failed to serialize WeaveMessage")?;
         let ct = self.cipher.encrypt(&plain)?;
@@ -157,7 +205,7 @@ fn parse_x25519(b64: &str) -> Result<X25519PublicKey> {
     Ok(X25519PublicKey::from(arr))
 }
 
-async fn write_frame(stream: &mut TcpStream, data: &[u8]) -> Result<()> {
+async fn write_frame<W: AsyncWrite + Unpin>(stream: &mut W, data: &[u8]) -> Result<()> {
     if data.len() > MAX_FRAME_BYTES {
         return Err(anyhow!("frame exceeds MAX_FRAME_BYTES"));
     }
@@ -168,7 +216,7 @@ async fn write_frame(stream: &mut TcpStream, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-async fn read_frame(stream: &mut TcpStream) -> Result<Option<Vec<u8>>> {
+async fn read_frame<R: AsyncRead + Unpin>(stream: &mut R) -> Result<Option<Vec<u8>>> {
     let mut len_buf = [0u8; 4];
     match stream.read_exact(&mut len_buf).await {
         Ok(_) => {}

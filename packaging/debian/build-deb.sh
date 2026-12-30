@@ -78,7 +78,8 @@ ExecStart=/bin/sh -c 'if [ -x "$HOME/.local/bin/weaved" ]; then exec "$HOME/.loc
 ExecStopPost=-/bin/sh -c 'fusermount3 -uz "$HOME/Weave" 2>/dev/null || true'
 Restart=on-failure
 RestartSec=2
-Environment=RUST_LOG=weave_daemon=info
+TimeoutStopSec=12
+Environment=RUST_LOG=weaved=info,weave_daemon=info,weave_protocol=info
 
 [Install]
 WantedBy=graphical-session.target

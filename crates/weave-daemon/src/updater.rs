@@ -323,7 +323,8 @@ pub async fn apply_linux_update(repo: &str) -> Result<String> {
             ExecStopPost=-/bin/sh -c 'fusermount3 -uz \"$HOME/Weave\" 2>/dev/null || true'\n\
             Restart=on-failure\n\
             RestartSec=2\n\
-            Environment=RUST_LOG=weave_daemon=info\n\n\
+            TimeoutStopSec=12\n\
+            Environment=RUST_LOG=weaved=info,weave_daemon=info,weave_protocol=info\n\n\
             [Install]\n\
             WantedBy=graphical-session.target\n";
         let _ = tokio::fs::write(&unit_path, unit_content).await;

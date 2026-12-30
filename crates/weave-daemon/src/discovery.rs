@@ -4,7 +4,6 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UdpSocket;
-use tokio::process::Command;
 use tracing::{debug, info, warn};
 use weave_protocol::{DiscoveryBeacon, MULTICAST_ADDR_V4};
 
@@ -87,10 +86,7 @@ fn spawn_tailscale_mesh_discovery(core: Arc<WeaveCore>) {
 
         loop {
             interval.tick().await;
-            let Ok(out) = Command::new("tailscale")
-                .args(["status", "--json"])
-                .output()
-                .await
+            let Ok(out) = crate::proc::output_timeout("tailscale", &["status", "--json"], Duration::from_secs(5)).await
             else {
                 // Tailscale not installed; quietly check again much later
                 tokio::time::sleep(Duration::from_secs(120)).await;

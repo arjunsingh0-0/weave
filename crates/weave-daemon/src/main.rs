@@ -68,7 +68,7 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "weave_daemon=info,weave_protocol=info".into()),
+                .unwrap_or_else(|_| "weaved=info,weave_daemon=info,weave_protocol=info".into()),
         )
         .init();
 
@@ -125,6 +125,9 @@ async fn main() -> Result<()> {
     info!("encrypted peer listener bound on 0.0.0.0:{actual_port}");
 
     let core = WeaveCore::new(store, identity, actual_port);
+    if !headless {
+        weave_daemon::audio_relay::recover_audio_routing().await;
+    }
 
     // Start Linux-to-Linux authenticated binary HTTP file server (port 42422) for ~/Weave browsing
     if !headless {
@@ -243,10 +246,21 @@ async fn main() -> Result<()> {
         tokio::signal::ctrl_c().await?;
     }
     info!("shutting down weaved cleanly (releasing Deskflow, Audio Relay, Camera & FUSE ~/Weave)");
-    core.shutdown().await;
-    drop(fuse_session.take());
-    if !args.login_screen {
-        weave_daemon::fuse_fs::WeaveFuseFs::unmount();
+    if tokio::time::timeout(std::time::Duration::from_secs(5), core.shutdown())
+        .await
+        .is_err()
+    {
+        warn!("cleanup exceeded 5s; exiting anyway");
     }
-    Ok(())
+    // Lazy-unmount first: dropping the session while a file manager still uses ~/Weave can block.
+    if !args.login_screen {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            tokio::task::spawn_blocking(weave_daemon::fuse_fs::WeaveFuseFs::unmount),
+        )
+        .await;
+    }
+    std::mem::forget(fuse_session.take());
+    // Exit directly: runtime teardown would otherwise wait on any stuck blocking thread.
+    std::process::exit(0);
 }

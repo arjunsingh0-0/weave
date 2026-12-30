@@ -123,37 +123,28 @@ impl AudioRelayEngine {
                 "device.description=\"{desc}\" node.description=\"{desc}\" device.icon_name=audio-headphones"
             );
 
-            if let Ok(out) = Command::new("pactl")
-                .args([
+            if let Ok(out) = pactl(&[
                     "load-module",
                     "module-null-sink",
                     &format!("sink_name={VIRTUAL_SINK_NAME}"),
                     &format!("sink_properties={sink_props}"),
                     "rate=48000",
                     "channels=2",
-                ])
-                .output()
-                .await
+                ]).await
             {
                 if out.status.success() {
                     let mod_id = String::from_utf8_lossy(&out.stdout).trim().to_string();
                     if !mod_id.is_empty() {
                         null_sink_module_id = Some(mod_id);
                         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-                        let _ = Command::new("pactl")
-                            .args(["set-sink-mute", VIRTUAL_SINK_NAME, "0"])
-                            .output()
-                            .await;
-                        let _ = Command::new("pactl")
-                            .args(["set-sink-volume", VIRTUAL_SINK_NAME, "100%"])
-                            .output()
-                            .await;
+                        let _ = pactl(&["set-sink-mute", VIRTUAL_SINK_NAME, "0"]).await;
+                        let _ = pactl(&["set-sink-volume", VIRTUAL_SINK_NAME, "100%"]).await;
 
                         if mode == AudioOutputMode::Exclusive {
-                            let _ = Command::new("pactl")
-                                .args(["set-default-sink", VIRTUAL_SINK_NAME])
-                                .output()
-                                .await;
+                            if let (Some(p), Some(prev)) = (saved_sink_path(), &previous_default_sink) {
+                                let _ = std::fs::write(p, prev);
+                            }
+                            let _ = pactl(&["set-default-sink", VIRTUAL_SINK_NAME]).await;
                             move_all_sink_inputs_to(VIRTUAL_SINK_NAME).await;
                         }
                     }
@@ -184,6 +175,7 @@ impl AudioRelayEngine {
             ])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .spawn()
         {
             Ok(c) => c,
@@ -200,6 +192,7 @@ impl AudioRelayEngine {
                 ])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
+                .kill_on_drop(true)
                 .spawn()
                 .context("failed to spawn parec/pw-record for Audio Relay")?,
         };
@@ -269,14 +262,8 @@ impl AudioRelayEngine {
             } else {
                 "@DEFAULT_SINK@"
             };
-            let _ = Command::new("pactl")
-                .args(["set-sink-mute", sink, if clamped == 0 { "1" } else { "0" }])
-                .output()
-                .await;
-            let _ = Command::new("pactl")
-                .args(["set-sink-volume", sink, &format!("{clamped}%")])
-                .output()
-                .await;
+            let _ = pactl(&["set-sink-mute", sink, if clamped == 0 { "1" } else { "0" }]).await;
+            let _ = pactl(&["set-sink-volume", sink, &format!("{clamped}%")]).await;
         }
         Ok(clamped)
     }
@@ -322,6 +309,7 @@ impl AudioRelayEngine {
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .spawn()
         {
             Ok(c) => c,
@@ -345,6 +333,7 @@ impl AudioRelayEngine {
                     .stdin(Stdio::piped())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
+                    .kill_on_drop(true)
                     .spawn()
                     .context("failed to spawn pacat/pw-play for Audio Relay")?
             }
@@ -405,18 +394,15 @@ impl AudioRelayEngine {
             // Restore previous default speaker/headphone sink and move active streams back!
             if let Some(prev) = s.previous_default_sink.as_deref() {
                 if s.mode == AudioOutputMode::Exclusive && !prev.is_empty() && prev != VIRTUAL_SINK_NAME {
-                    let _ = Command::new("pactl")
-                        .args(["set-default-sink", prev])
-                        .output()
-                        .await;
+                    let _ = pactl(&["set-default-sink", prev]).await;
                     move_all_sink_inputs_to(prev).await;
                 }
             }
             if let Some(mod_id) = s.null_sink_module_id {
-                let _ = Command::new("pactl")
-                    .args(["unload-module", &mod_id])
-                    .output()
-                    .await;
+                let _ = pactl(&["unload-module", &mod_id]).await;
+            }
+            if let Some(p) = saved_sink_path() {
+                let _ = std::fs::remove_file(p);
             }
             info!("Audio Relay sender stopped and default PipeWire output restored");
         }
@@ -435,16 +421,44 @@ impl AudioRelayEngine {
         self.stop_receiving().await;
     }
 
+    /// True when a sender is registered but its capture stream has died (e.g. PipeWire restarted).
+    pub async fn sender_died(&self) -> bool {
+        self.sender.lock().await.as_ref().is_some_and(|s| s.task.is_finished())
+    }
+
     pub async fn is_sending(&self) -> bool {
         self.sender.lock().await.is_some()
     }
 }
 
+/// `pactl` with a hard limit: it can block indefinitely while PipeWire is shutting down.
+async fn pactl(args: &[&str]) -> std::io::Result<std::process::Output> {
+    crate::proc::output_timeout("pactl", args, std::time::Duration::from_millis(1500)).await
+}
+
+/// Remembers the user's real output while the virtual sink is the default, so a crash or a
+/// killed session can be repaired on the next start instead of leaving the PC silent.
+fn saved_sink_path() -> Option<std::path::PathBuf> {
+    dirs::config_dir().map(|d| d.join("weave").join("previous_default_sink"))
+}
+
+/// Repairs audio routing left behind by a previous daemon that did not exit cleanly.
+pub async fn recover_audio_routing() {
+    unload_existing_weave_sinks().await;
+    let Some(path) = saved_sink_path() else { return };
+    let Ok(prev) = std::fs::read_to_string(&path) else { return };
+    let prev = prev.trim();
+    if !prev.is_empty() {
+        match pactl(&["set-default-sink", prev]).await {
+            Ok(o) if o.status.success() => info!("restored default audio output '{prev}' after unclean exit"),
+            _ => warn!("could not restore previous audio output '{prev}'"),
+        }
+    }
+    let _ = std::fs::remove_file(path);
+}
+
 async fn get_default_sink() -> Option<String> {
-    let out = Command::new("pactl")
-        .args(["get-default-sink"])
-        .output()
-        .await
+    let out = pactl(&["get-default-sink"]).await
         .ok()?;
     let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if name.is_empty() || name == VIRTUAL_SINK_NAME {
@@ -455,10 +469,7 @@ async fn get_default_sink() -> Option<String> {
 }
 
 async fn get_sink_volume_percent(sink: &str) -> Option<u8> {
-    let out = Command::new("pactl")
-        .args(["get-sink-volume", sink])
-        .output()
-        .await
+    let out = pactl(&["get-sink-volume", sink]).await
         .ok()?;
     let txt = String::from_utf8_lossy(&out.stdout);
     for tok in txt.split_whitespace() {
@@ -472,10 +483,7 @@ async fn get_sink_volume_percent(sink: &str) -> Option<u8> {
 }
 
 async fn move_all_sink_inputs_to(sink_name: &str) {
-    let Ok(out) = Command::new("pactl")
-        .args(["list", "short", "sink-inputs"])
-        .output()
-        .await
+    let Ok(out) = pactl(&["list", "short", "sink-inputs"]).await
     else {
         return;
     };
@@ -483,20 +491,14 @@ async fn move_all_sink_inputs_to(sink_name: &str) {
     for line in stdout.lines() {
         if let Some(id) = line.split_whitespace().next() {
             if id.chars().all(|c| c.is_ascii_digit()) {
-                let _ = Command::new("pactl")
-                    .args(["move-sink-input", id, sink_name])
-                    .output()
-                    .await;
+                let _ = pactl(&["move-sink-input", id, sink_name]).await;
             }
         }
     }
 }
 
 async fn unload_existing_weave_sinks() {
-    let Ok(out) = Command::new("pactl")
-        .args(["list", "short", "modules"])
-        .output()
-        .await
+    let Ok(out) = pactl(&["list", "short", "modules"]).await
     else {
         return;
     };
@@ -504,10 +506,7 @@ async fn unload_existing_weave_sinks() {
     for line in stdout.lines() {
         if line.contains(VIRTUAL_SINK_NAME) {
             if let Some(mod_id) = line.split_whitespace().next() {
-                let _ = Command::new("pactl")
-                    .args(["unload-module", mod_id])
-                    .output()
-                    .await;
+                let _ = pactl(&["unload-module", mod_id]).await;
             }
         }
     }

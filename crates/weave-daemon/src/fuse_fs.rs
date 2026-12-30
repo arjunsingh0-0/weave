@@ -152,6 +152,8 @@ impl WeaveFuseFs {
 
         let cache_dir = std::env::temp_dir().join("weave-fs-cache");
         let _ = fs::create_dir_all(&cache_dir);
+        // Cached copies of private photos live here; keep other local users out.
+        let _ = fs::set_permissions(&cache_dir, std::os::unix::fs::PermissionsExt::from_mode(0o700));
 
         let uid = unsafe { libc_geteuid() };
         let gid = unsafe { libc_getegid() };

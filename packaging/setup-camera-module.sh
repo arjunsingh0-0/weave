@@ -11,6 +11,14 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
+if ! modinfo v4l2loopback >/dev/null 2>&1; then
+  echo "ERROR: the v4l2loopback kernel module is not installed. Install it, then re-run this script:" >&2
+  echo "  Fedora:  enable RPM Fusion Free, then: sudo dnf install akmod-v4l2loopback && sudo akmods" >&2
+  echo "  Ubuntu:  sudo apt install v4l2loopback-dkms" >&2
+  echo "  Arch:    sudo pacman -S v4l2loopback-dkms" >&2
+  exit 1
+fi
+
 echo "▶ Configuring persistent dual v4l2loopback virtual cameras..."
 cat > /etc/modules-load.d/weave-camera.conf <<'EOF'
 v4l2loopback

@@ -7,6 +7,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use tokio::fs::File;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
@@ -29,6 +30,30 @@ use crate::proximity;
 use crate::transfer::{CHUNK_SIZE, IncomingFileWriter, prepare_file_offer};
 use crate::universal_control::UniversalControlEngine;
 use crate::updater;
+
+/// Budget for a TCP connect, and separately for the encrypted handshake.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// A peer that accepts no data for this long is treated as gone.
+const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+/// After this long offline, either side may redial (not just the lower device id).
+const REDIAL_ANYWAY_AFTER: Duration = Duration::from_secs(12);
+
+/// Notices a suspended, unplugged or crashed PC in ~20s instead of ~15min. Not used for phones,
+/// whose radios legitimately doze longer than that.
+fn detect_dead_peer(stream: &TcpStream) {
+    let sock = socket2::SockRef::from(stream);
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(8))
+        .with_interval(Duration::from_secs(4))
+        .with_retries(3);
+    let _ = sock.set_tcp_keepalive(&keepalive);
+    let _ = sock.set_tcp_user_timeout(Some(Duration::from_secs(20)));
+}
+
+fn with_default_port(addr: &str) -> String {
+    let host = addr.rsplit_once(':').map_or(addr, |(h, _)| h);
+    format!("{host}:{}", weave_protocol::DEFAULT_TCP_PORT)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerSummary {
@@ -166,6 +191,8 @@ struct LivePeer {
     address: Option<String>,
     sas_code: Option<String>,
     tx: Option<mpsc::Sender<WeaveMessage>>,
+    /// Low-priority lane for file chunks so transfers never delay input, audio control or clipboard.
+    bulk_tx: Option<mpsc::Sender<WeaveMessage>>,
     session_id: u64,
     file_server: Option<PeerFileServerEndpoint>,
     pairing_pending: bool,
@@ -222,13 +249,19 @@ pub struct WeaveCore {
     active_hotspot_ssid: RwLock<Option<String>>,
     pending_proximity_nonce: RwLock<Option<String>>,
     connecting_peers: RwLock<HashSet<String>>,
+    disconnected_at: RwLock<HashMap<String, Instant>>,
     next_session_id: AtomicU64,
 }
 
 impl WeaveCore {
     pub fn new(config: ConfigStore, identity: DeviceIdentity, tcp_port: u16) -> Arc<Self> {
         let settings = config.load_settings();
-        let trusted_map = config.load_trusted_peers();
+        let mut trusted_map = config.load_trusted_peers();
+        // Older versions stored the throwaway source port of incoming connections; discovery
+        // supplies the real port again within seconds if the peer uses a custom one.
+        for tp in trusted_map.values_mut() {
+            tp.last_address = tp.last_address.as_deref().map(with_default_port);
+        }
         let mut peers = HashMap::new();
         for (id, tp) in &trusted_map {
             peers.insert(
@@ -250,6 +283,7 @@ impl WeaveCore {
                     address: tp.last_address.clone(),
                     sas_code: None,
                     tx: None,
+                    bulk_tx: None,
                     session_id: 0,
                     file_server: None,
                     pairing_pending: false,
@@ -289,6 +323,7 @@ impl WeaveCore {
             active_hotspot_ssid: RwLock::new(None),
             pending_proximity_nonce: RwLock::new(None),
             connecting_peers: RwLock::new(HashSet::new()),
+            disconnected_at: RwLock::new(HashMap::new()),
             next_session_id: AtomicU64::new(1),
         });
 
@@ -379,6 +414,31 @@ impl WeaveCore {
                 }
             }
         });
+
+        // Rebuild input sharing when the compositor drops the session (lock, suspend, display change).
+        if let Some(mut restarts) = core.universal_control.take_restart_requests() {
+            let weak = Arc::downgrade(&core);
+            tokio::spawn(async move {
+                while let Some(req) = restarts.recv().await {
+                    for delay in [1u64, 3, 8, 20, 45] {
+                        tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+                        let Some(core) = weak.upgrade() else { return };
+                        if !core.universal_control.is_current_epoch(req.generation) {
+                            break; // the user stopped or restarted it meanwhile
+                        }
+                        match core
+                            .launch_deskflow_server(req.peer_id.clone(), req.edge.clone(), req.generation)
+                            .await {
+                            Ok(_) => {
+                                info!("Deskflow rebuilt after: {}", req.reason);
+                                break;
+                            }
+                            Err(e) => warn!("Deskflow rebuild failed: {e}"),
+                        }
+                    }
+                }
+            });
+        }
 
         core
     }
@@ -525,6 +585,14 @@ impl WeaveCore {
         }
         let addr_str = format!("{}:{}", from.ip(), beacon.tcp_port);
         let is_trusted = self.trusted.read().await.contains_key(&beacon.device_id);
+        // Normally only the lower device id dials. If the link has been down for a while the other
+        // side may not have noticed, so either side may dial then.
+        let link_stale = self
+            .disconnected_at
+            .read()
+            .await
+            .get(&beacon.device_id)
+            .is_some_and(|t| t.elapsed() > REDIAL_ANYWAY_AFTER);
         let (should_connect, changed) = {
             let mut peers = self.peers.write().await;
             let existed = peers.contains_key(&beacon.device_id);
@@ -545,6 +613,7 @@ impl WeaveCore {
                 address: Some(addr_str.clone()),
                 sas_code: None,
                 tx: None,
+                bulk_tx: None,
                 session_id: 0,
                 file_server: None,
                 pairing_pending: false,
@@ -566,7 +635,9 @@ impl WeaveCore {
 
             // Tie-breaker avoids simultaneous dual connections between two trusted peers.
             let conn_needed =
-                is_trusted && entry.tx.is_none() && self.identity.device_id < beacon.device_id;
+                is_trusted
+                    && entry.tx.is_none()
+                    && (link_stale || self.identity.device_id < beacon.device_id);
             (conn_needed, dirty)
         };
 
@@ -590,10 +661,17 @@ impl WeaveCore {
     }
 
     pub async fn connect_to_address(self: &Arc<Self>, addr: &str) -> Result<String> {
-        let stream = TcpStream::connect(addr).await?;
+        let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+            .await
+            .map_err(|_| anyhow!("connection to {addr} timed out"))??;
         let _ = stream.set_nodelay(true);
         let local_info = self.local_device_info().await;
-        let hs = perform_client_handshake(stream, &self.identity, local_info).await?;
+        let hs = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            perform_client_handshake(stream, &self.identity, local_info),
+        )
+        .await
+        .map_err(|_| anyhow!("handshake with {addr} timed out"))??;
         let peer_id = hs.peer.device_id.clone();
         self.register_connected_channel(hs.peer, hs.sas_code, Some(addr.to_string()), hs.channel)
             .await?;
@@ -603,8 +681,24 @@ impl WeaveCore {
     pub async fn accept_incoming_tcp(self: &Arc<Self>, stream: TcpStream, remote: SocketAddr) -> Result<()> {
         let _ = stream.set_nodelay(true);
         let local_info = self.local_device_info().await;
-        let hs = perform_server_handshake(stream, &self.identity, local_info).await?;
-        self.register_connected_channel(hs.peer, hs.sas_code, Some(remote.to_string()), hs.channel)
+        let hs = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            perform_server_handshake(stream, &self.identity, local_info),
+        )
+        .await
+        .map_err(|_| anyhow!("handshake timed out"))??;
+        // `remote` carries the peer's throwaway source port. Keep the listening port we already
+        // know for this host, else assume the default, so later reconnects dial something real.
+        let ip = remote.ip().to_string();
+        let known = self
+            .peers
+            .read()
+            .await
+            .get(&hs.peer.device_id)
+            .and_then(|p| p.address.clone())
+            .filter(|a| a.rsplit_once(':').is_some_and(|(h, _)| h == ip));
+        let addr = known.unwrap_or_else(|| format!("{ip}:{}", weave_protocol::DEFAULT_TCP_PORT));
+        self.register_connected_channel(hs.peer, hs.sas_code, Some(addr), hs.channel)
             .await
     }
 
@@ -613,7 +707,7 @@ impl WeaveCore {
         peer: DeviceInfo,
         sas_code: String,
         address: Option<String>,
-        mut channel: EncryptedChannel,
+        channel: EncryptedChannel,
     ) -> Result<()> {
         // If already trusted, verify public key matches pinned Ed25519 identity!
         if let Some(pinned) = self.trusted.read().await.get(&peer.device_id) {
@@ -628,7 +722,11 @@ impl WeaveCore {
         let peer_id = peer.device_id.clone();
         let peer_name = peer.device_name.clone();
         let my_session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, mut rx) = mpsc::channel::<WeaveMessage>(128);
+        let (tx, mut rx) = mpsc::channel::<WeaveMessage>(256);
+        let (bulk_tx, mut bulk_rx) = mpsc::channel::<WeaveMessage>(4);
+        if peer.kind != DeviceKind::Phone {
+            detect_dead_peer(channel.tcp_stream());
+        }
 
         {
             let mut peers = self.peers.write().await;
@@ -637,6 +735,7 @@ impl WeaveCore {
                 address: address.clone(),
                 sas_code: Some(sas_code.clone()),
                 tx: Some(tx.clone()),
+                bulk_tx: Some(bulk_tx.clone()),
                 session_id: my_session_id,
                 file_server: None,
                 pairing_pending: false,
@@ -648,6 +747,8 @@ impl WeaveCore {
             }
             entry.sas_code = Some(sas_code.clone());
             entry.tx = Some(tx);
+            entry.bulk_tx = Some(bulk_tx);
+            self.disconnected_at.write().await.remove(&peer_id);
             entry.session_id = my_session_id;
             entry.last_seen = Utc::now();
         }
@@ -790,37 +891,62 @@ impl WeaveCore {
 
         let core = Arc::clone(self);
         tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    maybe_out = rx.recv() => {
-                        match maybe_out {
-                            Some(msg) => {
-                                if let Err(e) = channel.send(&msg).await {
-                                    warn!("send to {peer_name} failed: {e}");
-                                    break;
-                                }
-                            }
-                            None => break,
+            let (mut sender, mut receiver) = channel.into_split();
+
+            // Independent read and write loops: `recv` is not cancel-safe, and a peer that is slow
+            // to read must never stop us from reading its replies.
+            let write_loop = async {
+                let (mut ctl_open, mut bulk_open) = (true, true);
+                while ctl_open || bulk_open {
+                    let msg = tokio::select! {
+                        biased;
+                        m = rx.recv(), if ctl_open => match m {
+                            Some(m) => m,
+                            None => { ctl_open = false; continue; }
+                        },
+                        m = bulk_rx.recv(), if bulk_open => match m {
+                            Some(m) => m,
+                            None => { bulk_open = false; continue; }
+                        },
+                    };
+                    match tokio::time::timeout(SEND_TIMEOUT, sender.send(&msg)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            warn!("send to {peer_name} failed: {e}");
+                            return;
                         }
-                    }
-                    incoming = channel.recv() => {
-                        match incoming {
-                            Ok(Some(msg)) => {
-                                if let Err(e) = core.handle_peer_message(&peer_id, msg).await {
-                                    warn!("error handling message from {peer_name}: {e}");
-                                }
-                            }
-                            Ok(None) => {
-                                info!("peer {peer_name} session #{my_session_id} disconnected");
-                                break;
-                            }
-                            Err(e) => {
-                                warn!("recv from {peer_name} session #{my_session_id} failed: {e}");
-                                break;
-                            }
+                        Err(_) => {
+                            warn!("send to {peer_name} stalled for {SEND_TIMEOUT:?}; dropping session #{my_session_id}");
+                            return;
                         }
                     }
                 }
+                // Superseded by a newer session. Both PCs may have dialled at once and picked
+                // different winners, so keep reading until the peer closes this socket.
+                std::future::pending::<()>().await;
+            };
+            let read_loop = async {
+                loop {
+                    match receiver.recv().await {
+                        Ok(Some(msg)) => {
+                            if let Err(e) = core.handle_peer_message(&peer_id, msg).await {
+                                warn!("error handling message from {peer_name}: {e}");
+                            }
+                        }
+                        Ok(None) => {
+                            info!("peer {peer_name} session #{my_session_id} disconnected");
+                            break;
+                        }
+                        Err(e) => {
+                            warn!("recv from {peer_name} session #{my_session_id} failed: {e}");
+                            break;
+                        }
+                    }
+                }
+            };
+            tokio::select! {
+                _ = write_loop => {}
+                _ = read_loop => {}
             }
 
             // CRITICAL: Only clear live state if no newer session superseded this socket!
@@ -829,6 +955,7 @@ impl WeaveCore {
                 if let Some(p) = peers.get_mut(&peer_id) {
                     if p.session_id == my_session_id {
                         p.tx = None;
+                        p.bulk_tx = None;
                         true
                     } else {
                         false
@@ -838,6 +965,10 @@ impl WeaveCore {
                 }
             };
             if still_current {
+                core.disconnected_at
+                    .write()
+                    .await
+                    .insert(peer_id.clone(), Instant::now());
                 core.universal_control.on_peer_disconnected(&peer_id).await;
                 core.camera.disarm_peer(&peer_id).await;
                 let clear_cam_peer = core
@@ -1844,7 +1975,7 @@ impl WeaveCore {
             if n == 0 {
                 break;
             }
-            self.send_to_peer(
+            self.send_bulk_to_peer(
                 &out.peer_id,
                 WeaveMessage::FileChunk {
                     transfer_id: out.offer.transfer_id.clone(),
@@ -1863,7 +1994,7 @@ impl WeaveCore {
             });
         }
 
-        self.send_to_peer(
+        self.send_bulk_to_peer(
             &out.peer_id,
             WeaveMessage::FileComplete {
                 transfer_id: out.offer.transfer_id.clone(),
@@ -2173,6 +2304,10 @@ impl WeaveCore {
     }
 
     pub async fn audio_relay_status_json(&self) -> String {
+        if self.audio_relay.sender_died().await {
+            warn!("Audio Relay capture stopped unexpectedly — cleaning up and restoring speakers");
+            self.stop_audio_relay().await;
+        }
         let state = self.audio_relay_peer.read().await;
         let (mode, volume_percent) = self.audio_relay.current_mode_and_volume().await;
         match state.as_ref() {
@@ -2219,6 +2354,21 @@ impl WeaveCore {
                 .ok_or_else(|| anyhow!("no connected Linux PC found for Deskflow control"))?
         };
 
+        let eff_edge = if edge.trim().is_empty() {
+            self.settings.read().await.uc_edge.clone()
+        } else {
+            edge.trim().to_ascii_lowercase()
+        };
+        let generation = self.universal_control.begin_epoch();
+        self.launch_deskflow_server(target_id, eff_edge, generation).await
+    }
+
+    async fn launch_deskflow_server(
+        self: &Arc<Self>,
+        target_id: String,
+        eff_edge: String,
+        generation: u64,
+    ) -> Result<String> {
         self.ensure_connected(&target_id).await?;
         let (peer_name, peer_tx) = {
             let peers = self.peers.read().await;
@@ -2230,14 +2380,8 @@ impl WeaveCore {
                 p.tx.clone().ok_or_else(|| anyhow!("device not connected"))?,
             )
         };
-        let eff_edge = if edge.trim().is_empty() {
-            self.settings.read().await.uc_edge.clone()
-        } else {
-            edge.trim().to_ascii_lowercase()
-        };
-
         self.universal_control
-            .start_server(target_id, peer_name, eff_edge, peer_tx)
+            .start_server(target_id, peer_name, eff_edge, peer_tx, generation)
             .await
     }
 
@@ -2666,9 +2810,24 @@ impl WeaveCore {
             }
             p.address.clone()
         };
-        let addr = maybe_addr.ok_or_else(|| anyhow!("no known address for device {device_id}"))?;
-        self.connect_to_address(&addr).await?;
-        Ok(())
+        let mut addrs: Vec<String> = maybe_addr.into_iter().collect();
+        if let Some(tp) = self.trusted.read().await.get(device_id) {
+            addrs.extend(tp.last_address.clone());
+            addrs.extend(tp.alt_addresses.iter().cloned());
+        }
+        let mut tried = HashSet::new();
+        let mut last_err = anyhow!("no known address for device {device_id}");
+        for addr in addrs {
+            if !tried.insert(addr.clone()) {
+                continue;
+            }
+            match self.connect_to_address(&addr).await {
+                Ok(id) if id == device_id => return Ok(()),
+                Ok(_) => last_err = anyhow!("{addr} now belongs to a different device"),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
     }
 
     async fn send_to_peer(&self, device_id: &str, msg: WeaveMessage) -> Result<()> {
@@ -2679,7 +2838,23 @@ impl WeaveCore {
             .get(device_id)
             .and_then(|p| p.tx.clone())
             .ok_or_else(|| anyhow!("device {device_id} is not connected"))?;
-        tx.send(msg).await?;
+        tokio::time::timeout(SEND_TIMEOUT, tx.send(msg))
+            .await
+            .map_err(|_| anyhow!("device {device_id} is not responding"))??;
+        Ok(())
+    }
+
+    async fn send_bulk_to_peer(&self, device_id: &str, msg: WeaveMessage) -> Result<()> {
+        let tx = self
+            .peers
+            .read()
+            .await
+            .get(device_id)
+            .and_then(|p| p.bulk_tx.clone())
+            .ok_or_else(|| anyhow!("device {device_id} is not connected"))?;
+        tokio::time::timeout(SEND_TIMEOUT, tx.send(msg))
+            .await
+            .map_err(|_| anyhow!("device {device_id} is not responding"))??;
         Ok(())
     }
 
@@ -2693,7 +2868,8 @@ impl WeaveCore {
                 .collect()
         };
         for tx in senders {
-            let _ = tx.send(msg.clone()).await;
+            // One unresponsive device must not hold up the others (or shutdown).
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), tx.send(msg.clone())).await;
         }
     }
 }

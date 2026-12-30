@@ -118,10 +118,20 @@ pub fn derive_sas_code(pubkey_a: &str, pubkey_b: &str, shared_secret: &[u8; 32])
 /// Symmetric ChaCha20-Poly1305 bidirectional session cipher with directional HKDF subkeys
 /// and monotonically increasing 96-bit nonces to prevent replay and nonce reuse.
 pub struct SessionCipher {
-    tx_cipher: ChaCha20Poly1305,
-    rx_cipher: ChaCha20Poly1305,
-    tx_counter: u64,
-    rx_counter: u64,
+    tx: TxCipher,
+    rx: RxCipher,
+}
+
+/// Encrypting half of a [`SessionCipher`].
+pub struct TxCipher {
+    cipher: ChaCha20Poly1305,
+    counter: u64,
+}
+
+/// Decrypting half of a [`SessionCipher`].
+pub struct RxCipher {
+    cipher: ChaCha20Poly1305,
+    counter: u64,
 }
 
 impl SessionCipher {
@@ -136,31 +146,52 @@ impl SessionCipher {
 
         let (tx_key, rx_key) = if is_initiator { (c2s, s2c) } else { (s2c, c2s) };
         Ok(Self {
-            tx_cipher: ChaCha20Poly1305::new((&tx_key).into()),
-            rx_cipher: ChaCha20Poly1305::new((&rx_key).into()),
-            tx_counter: 0,
-            rx_counter: 0,
+            tx: TxCipher {
+                cipher: ChaCha20Poly1305::new((&tx_key).into()),
+                counter: 0,
+            },
+            rx: RxCipher {
+                cipher: ChaCha20Poly1305::new((&rx_key).into()),
+                counter: 0,
+            },
         })
     }
 
     pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
-        let nonce = counter_to_nonce(self.tx_counter);
-        self.tx_counter = self
-            .tx_counter
-            .checked_add(1)
-            .ok_or_else(|| anyhow!("tx nonce overflow"))?;
-        self.tx_cipher
-            .encrypt(&nonce, plaintext)
-            .map_err(|_| anyhow!("AEAD encryption failed"))
+        self.tx.encrypt(plaintext)
     }
 
     pub fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>> {
-        let nonce = counter_to_nonce(self.rx_counter);
-        self.rx_counter = self
-            .rx_counter
+        self.rx.decrypt(ciphertext)
+    }
+
+    /// Splits into independent directional halves for concurrent reader/writer loops.
+    pub fn into_split(self) -> (TxCipher, RxCipher) {
+        (self.tx, self.rx)
+    }
+}
+
+impl TxCipher {
+    pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        let nonce = counter_to_nonce(self.counter);
+        self.counter = self
+            .counter
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("tx nonce overflow"))?;
+        self.cipher
+            .encrypt(&nonce, plaintext)
+            .map_err(|_| anyhow!("AEAD encryption failed"))
+    }
+}
+
+impl RxCipher {
+    pub fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>> {
+        let nonce = counter_to_nonce(self.counter);
+        self.counter = self
+            .counter
             .checked_add(1)
             .ok_or_else(|| anyhow!("rx nonce overflow"))?;
-        self.rx_cipher
+        self.cipher
             .decrypt(&nonce, ciphertext)
             .map_err(|_| anyhow!("AEAD decryption failed"))
     }

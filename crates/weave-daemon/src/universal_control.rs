@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char, c_double, c_int, c_void};
 use std::os::fd::IntoRawFd;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
@@ -251,6 +251,32 @@ impl Drop for LibEi {
 // ============================================================================
 // Server Side: Seamless Screen-Edge Capture (`org.freedesktop.portal.InputCapture` + `libei`)
 // ============================================================================
+/// Outgoing peer channel that can be hot-swapped when the peer reconnects.
+type PeerTx = Arc<std::sync::RwLock<mpsc::Sender<WeaveMessage>>>;
+
+fn send_via(slot: &PeerTx, msg: WeaveMessage) -> bool {
+    slot.read().is_ok_and(|tx| tx.try_send(msg).is_ok())
+}
+
+fn uc_msg(action: &str, edge: &str, pos_norm: f64) -> WeaveMessage {
+    WeaveMessage::UniversalControl {
+        action: action.into(),
+        message: String::new(),
+        edge: edge.into(),
+        pos_norm,
+    }
+}
+
+/// Asks the owner to rebuild a capture session the compositor invalidated
+/// (screen lock, suspend, monitor/scale change, portal restart).
+#[derive(Debug, Clone)]
+pub struct RestartRequest {
+    pub generation: u64,
+    pub peer_id: String,
+    pub edge: String,
+    pub reason: String,
+}
+
 struct ActiveCaptureServer {
     conn: Connection,
     ic_proxy: zbus::Proxy<'static>,
@@ -258,8 +284,8 @@ struct ActiveCaptureServer {
     peer_id: String,
     peer_name: String,
     edge: String,
-    bounds: ScreenRect,
-    peer_tx: Arc<std::sync::RwLock<mpsc::Sender<WeaveMessage>>>,
+    zones: Vec<ScreenRect>,
+    peer_tx: PeerTx,
     running: Arc<AtomicBool>,
     capturing: Arc<AtomicBool>,
     enter_acked: Arc<AtomicBool>,
@@ -283,6 +309,7 @@ struct ActiveRemoteClient {
     server_peer_id: String,
     return_edge: String,
     in_control: Arc<AtomicBool>,
+    leave_tx: PeerTx,
     cmd_tx: mpsc::Sender<ClientCmd>,
     worker_task: JoinHandle<()>,
 }
@@ -299,14 +326,36 @@ struct ActiveRemoteClient {
 pub struct UniversalControlEngine {
     server: Mutex<Option<ActiveCaptureServer>>,
     client: Mutex<Option<ActiveRemoteClient>>,
+    /// Bumped by every user start/stop, so an automatic rebuild never overrides the user.
+    epoch: AtomicU64,
+    restart_tx: mpsc::Sender<RestartRequest>,
+    restart_rx: std::sync::Mutex<Option<mpsc::Receiver<RestartRequest>>>,
 }
 
 impl UniversalControlEngine {
     pub fn new() -> Arc<Self> {
+        let (restart_tx, restart_rx) = mpsc::channel(8);
         Arc::new(Self {
             server: Mutex::new(None),
             client: Mutex::new(None),
+            epoch: AtomicU64::new(1),
+            restart_tx,
+            restart_rx: std::sync::Mutex::new(Some(restart_rx)),
         })
+    }
+
+    /// Restart requests raised by capture sessions (single consumer).
+    pub fn take_restart_requests(&self) -> Option<mpsc::Receiver<RestartRequest>> {
+        self.restart_rx.lock().ok()?.take()
+    }
+
+    /// Registers a user start/stop, invalidating any rebuild still in flight.
+    pub fn begin_epoch(&self) -> u64 {
+        self.epoch.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn is_current_epoch(&self, generation: u64) -> bool {
+        self.epoch.load(Ordering::SeqCst) == generation
     }
 
     /// Start **Server Mode** on this PC.
@@ -316,6 +365,7 @@ impl UniversalControlEngine {
         peer_name: String,
         edge: String,
         peer_tx: mpsc::Sender<WeaveMessage>,
+        generation: u64,
     ) -> Result<String> {
         self.stop_server().await;
         let libei = LibEi::load()?;
@@ -384,23 +434,31 @@ impl UniversalControlEngine {
             .get("zone_set")
             .and_then(|v| u32::try_from(v.clone()).ok())
             .unwrap_or(0);
-        let bounds = extract_zones_bounds(&res2).unwrap_or_default();
+        let zones = extract_zones(&res2);
+        let bounds = bounding_rect(&zones);
         info!(
-            "InputCapture monitor bounds: {}x{} at ({},{}) zone_set={zone_set}",
-            bounds.width, bounds.height, bounds.x, bounds.y
+            "InputCapture monitor bounds: {}x{} at ({},{}) across {} monitor(s), zone_set={zone_set}",
+            bounds.width, bounds.height, bounds.x, bounds.y, zones.len()
         );
 
         // 3. SetPointerBarriers
-        let barrier_pos = compute_edge_barrier(bounds, &edge);
+        let barrier_segments = compute_edge_barriers(&zones, &edge);
+        let barrier_count = barrier_segments.len();
         let req_tok3 = format!("weave_ic_sb_{}", Uuid::new_v4().simple());
         let mut resp3 = subscribe_portal_request(&conn, &req_tok3).await?;
         let mut opts3: HashMap<&str, Value<'_>> = HashMap::new();
         opts3.insert("handle_token", Value::from(req_tok3.as_str()));
 
-        let mut barrier_map: HashMap<&str, Value<'_>> = HashMap::new();
-        barrier_map.insert("barrier_id", Value::from(1u32));
-        barrier_map.insert("position", Value::from(barrier_pos));
-        let barriers = vec![barrier_map];
+        let barriers: Vec<HashMap<&str, Value<'_>>> = barrier_segments
+            .into_iter()
+            .enumerate()
+            .map(|(i, pos)| {
+                HashMap::from([
+                    ("barrier_id", Value::from(i as u32 + 1)),
+                    ("position", Value::from(pos)),
+                ])
+            })
+            .collect();
 
         let _req_path3: OwnedObjectPath = proxy
             .call(
@@ -413,9 +471,18 @@ impl UniversalControlEngine {
                 ),
             )
             .await?;
-        let (code3, _) = recv_portal_response(&mut resp3).await?;
+        let (code3, res3) = recv_portal_response(&mut resp3).await?;
         if code3 != 0 {
             return Err(anyhow!("SetPointerBarriers failed (code {code3})"));
+        }
+        let failed = res3
+            .get("failed_barriers")
+            .and_then(|v| Vec::<u32>::try_from(v.clone()).ok())
+            .unwrap_or_default();
+        if failed.len() >= barrier_count {
+            return Err(anyhow!("the compositor rejected the '{edge}' screen edge"));
+        } else if !failed.is_empty() {
+            warn!("compositor rejected {} of {barrier_count} edge barriers", failed.len());
         }
 
         // 4. ConnectToEIS -> attach coalesced libei receiver thread
@@ -435,7 +502,8 @@ impl UniversalControlEngine {
         let activation_id = Arc::new(AtomicU32::new(0));
         let (release_tx, mut release_rx) = mpsc::channel::<f64>(8);
 
-        let shared_peer_tx = Arc::new(std::sync::RwLock::new(peer_tx.clone()));
+        let shared_peer_tx: PeerTx = Arc::new(std::sync::RwLock::new(peer_tx.clone()));
+        let (fault_tx, mut fault_rx) = mpsc::channel::<&'static str>(4);
         let ei_running = Arc::clone(&running);
         let ei_capturing = Arc::clone(&capturing);
         let ei_peer_tx = Arc::clone(&shared_peer_tx);
@@ -450,92 +518,121 @@ impl UniversalControlEngine {
                     ei_capturing,
                     ei_peer_tx,
                     ei_rel_tx,
+                    fault_tx,
                 );
             })
             .context("failed to spawn libei receiver thread")?;
 
-        // 5. Subscribe to Activated & Deactivated + handle guaranteed Release + 1.5s ACK watchdog
+        // 5. One ordered signal stream. Separate per-signal streams can be polled out of order, so a
+        // stale Deactivated could cancel a newer Activated and leave the cursor trapped.
+        let mut ic_signals = proxy.receive_all_signals().await?;
+        let sess_proxy: zbus::Proxy<'static> = zbus::proxy::Builder::<zbus::Proxy<'static>>::new(&conn)
+            .destination(PORTAL_BUS)?
+            .path(session_path.clone())?
+            .interface(PORTAL_SESSION_IFACE)?
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await?;
+        let mut closed_stream = sess_proxy.receive_signal("Closed").await?;
+
         let sig_proxy = proxy.clone();
         let sig_sess = session_path.clone();
         let sig_capturing = Arc::clone(&capturing);
         let sig_acked = Arc::clone(&enter_acked);
         let sig_act_id = Arc::clone(&activation_id);
         let sig_edge = edge.clone();
+        let sig_zones = zones.clone();
         let sig_tx = Arc::clone(&shared_peer_tx);
         let sig_running = Arc::clone(&running);
         let sig_rel_tx = release_tx.clone();
+        let sig_restart = self.restart_tx.clone();
+        let sig_peer_id = peer_id.clone();
 
         let signal_task = tokio::spawn(async move {
-            let Ok(mut act_stream) = sig_proxy.receive_signal("Activated").await else {
-                return;
-            };
-            let Ok(mut deact_stream) = sig_proxy.receive_signal("Deactivated").await else {
-                return;
-            };
-
-            loop {
-                if !sig_running.load(Ordering::Relaxed) {
-                    break;
-                }
+            let fault: &'static str = loop {
                 tokio::select! {
-                    Some(sig) = act_stream.next() => {
-                        if let Ok((_sp, map)) = sig.body().deserialize::<(OwnedObjectPath, HashMap<String, OwnedValue>)>() {
-                            let aid = map.get("activation_id")
-                                .and_then(|v| u32::try_from(v.clone()).ok())
-                                .unwrap_or(0);
-                            let (cx, cy) = map.get("cursor_position")
-                                .and_then(|v| <(f64, f64)>::try_from(v.clone()).ok())
-                                .unwrap_or((bounds.width as f64 / 2.0, bounds.height as f64 / 2.0));
-                            let pos_norm = normalize_edge_pos(bounds, &sig_edge, cx, cy);
-                            sig_act_id.store(aid, Ordering::SeqCst);
-                            sig_acked.store(false, Ordering::SeqCst);
-                            sig_capturing.store(true, Ordering::SeqCst);
-                            info!("Deskflow cursor crossed '{sig_edge}' edge (aid={aid}, pos={pos_norm:.2})");
-                            if let Ok(tx) = sig_tx.read() {
-                                let _ = tx.try_send(WeaveMessage::UniversalControl {
-                                    action: "enter".into(),
-                                    message: String::new(),
-                                    edge: opposite_edge(&sig_edge).into(),
-                                    pos_norm,
+                    maybe_sig = ic_signals.next() => {
+                        let Some(sig) = maybe_sig else { break "portal went away" };
+                        let member = sig.header().member().map(|m| m.to_string()).unwrap_or_default();
+                        let Ok((sp, map)) = sig.body().deserialize::<(OwnedObjectPath, HashMap<String, OwnedValue>)>() else {
+                            continue;
+                        };
+                        if sp != sig_sess {
+                            continue;
+                        }
+                        let aid = map.get("activation_id").and_then(|v| u32::try_from(v.clone()).ok());
+                        match member.as_str() {
+                            "Activated" => {
+                                let aid = aid.unwrap_or(0);
+                                let (cx, cy) = map.get("cursor_position")
+                                    .and_then(|v| <(f64, f64)>::try_from(v.clone()).ok())
+                                    .unwrap_or((
+                                        bounds.x as f64 + bounds.width as f64 / 2.0,
+                                        bounds.y as f64 + bounds.height as f64 / 2.0,
+                                    ));
+                                let pos_norm = normalize_edge_pos(bounds, &sig_edge, cx, cy);
+                                sig_act_id.store(aid, Ordering::SeqCst);
+                                sig_acked.store(false, Ordering::SeqCst);
+                                sig_capturing.store(true, Ordering::SeqCst);
+                                info!("Deskflow cursor crossed '{sig_edge}' edge (aid={aid}, pos={pos_norm:.2})");
+                                if !send_via(&sig_tx, uc_msg("enter", opposite_edge(&sig_edge), pos_norm)) {
+                                    warn!("Deskflow peer is unreachable — returning cursor immediately");
+                                    let _ = sig_rel_tx.try_send(pos_norm);
+                                    continue;
+                                }
+
+                                // Anti-freeze watchdog: never keep the cursor if the client stays silent.
+                                let wd_acked = Arc::clone(&sig_acked);
+                                let wd_cap = Arc::clone(&sig_capturing);
+                                let wd_aid = Arc::clone(&sig_act_id);
+                                let wd_rel = sig_rel_tx.clone();
+                                let wd_tx = Arc::clone(&sig_tx);
+                                let wd_edge = opposite_edge(&sig_edge);
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                                    if wd_cap.load(Ordering::SeqCst)
+                                        && wd_aid.load(Ordering::SeqCst) == aid
+                                        && !wd_acked.load(Ordering::SeqCst)
+                                    {
+                                        warn!("Deskflow client did not ACK enter within 1.5s — releasing cursor and restarting the client");
+                                        let _ = wd_rel.try_send(pos_norm);
+                                        // Rebuild the remote client so the next crossing works.
+                                        send_via(&wd_tx, uc_msg("stop", "", 0.5));
+                                        send_via(&wd_tx, uc_msg("start", wd_edge, 0.5));
+                                    }
                                 });
                             }
-
-                            // Anti-freeze watchdog: if client PC doesn't confirm RemoteDesktop ready
-                            // within 1.5s, immediately release cursor back so laptop NEVER freezes!
-                            let wd_acked = Arc::clone(&sig_acked);
-                            let wd_cap = Arc::clone(&sig_capturing);
-                            let wd_aid = Arc::clone(&sig_act_id);
-                            let wd_rel = sig_rel_tx.clone();
-                            tokio::spawn(async move {
-                                tokio::time::sleep(Duration::from_millis(1500)).await;
-                                if wd_cap.load(Ordering::SeqCst)
-                                    && wd_aid.load(Ordering::SeqCst) == aid
-                                    && !wd_acked.load(Ordering::SeqCst)
-                                {
-                                    warn!("Deskflow client did not ACK enter within 1.5s — auto-releasing cursor to prevent freeze!");
-                                    let _ = wd_rel.try_send(pos_norm);
+                            "Deactivated" => {
+                                // Ignore a late Deactivated belonging to an earlier activation.
+                                let stale = aid.is_some_and(|a| a != sig_act_id.load(Ordering::SeqCst));
+                                if !stale && sig_capturing.swap(false, Ordering::SeqCst) {
+                                    sig_acked.store(false, Ordering::SeqCst);
+                                    // Compositor ended the capture itself: don't leave keys held remotely.
+                                    send_via(&sig_tx, uc_msg("release_keys", "", 0.5));
                                 }
-                            });
+                            }
+                            "Disabled" => break "compositor disabled input capture",
+                            "ZonesChanged" => {
+                                // `zone_set` names the invalidated set; only ours matters.
+                                let ours = map.get("zone_set")
+                                    .and_then(|v| u32::try_from(v.clone()).ok())
+                                    .is_none_or(|z| z == zone_set);
+                                if ours {
+                                    break "monitor layout changed";
+                                }
+                            }
+                            _ => {}
                         }
                     }
-                    Some(_sig) = deact_stream.next() => {
-                        sig_capturing.store(false, Ordering::SeqCst);
-                        sig_acked.store(false, Ordering::SeqCst);
-                    }
+                    _ = closed_stream.next() => break "compositor closed the session",
+                    Some(reason) = fault_rx.recv() => break reason,
                     Some(pos_norm) = release_rx.recv() => {
                         if sig_capturing.swap(false, Ordering::SeqCst) {
                             sig_acked.store(false, Ordering::SeqCst);
                             // Tell client to release any held keys/mouse buttons immediately
-                            if let Ok(tx) = sig_tx.read() {
-                                let _ = tx.try_send(WeaveMessage::UniversalControl {
-                                    action: "release_keys".into(),
-                                    message: String::new(),
-                                    edge: String::new(),
-                                    pos_norm,
-                                });
-                            }
+                            send_via(&sig_tx, uc_msg("release_keys", "", pos_norm));
                             let aid = sig_act_id.load(Ordering::SeqCst);
-                            let (rx, ry) = return_cursor_pos(bounds, &sig_edge, pos_norm);
+                            let (rx, ry) = return_cursor_pos(&sig_zones, &sig_edge, pos_norm);
                             let mut rel_opts: HashMap<&str, Value<'_>> = HashMap::new();
                             rel_opts.insert("activation_id", Value::from(aid));
                             rel_opts.insert("cursor_position", Value::from((rx, ry)));
@@ -547,8 +644,21 @@ impl UniversalControlEngine {
                             info!("Deskflow cursor returned to local PC ({rx:.0}, {ry:.0})");
                         }
                     }
-                    else => break,
                 }
+            };
+            if sig_capturing.swap(false, Ordering::SeqCst) {
+                send_via(&sig_tx, uc_msg("release_keys", "", 0.5));
+            }
+            if sig_running.load(Ordering::SeqCst) {
+                warn!("Deskflow capture session ended ({fault}) — rebuilding it");
+                let _ = sig_restart
+                    .send(RestartRequest {
+                        generation,
+                        peer_id: sig_peer_id,
+                        edge: sig_edge,
+                        reason: fault.into(),
+                    })
+                    .await;
             }
         });
 
@@ -559,14 +669,11 @@ impl UniversalControlEngine {
             .await
             .context("InputCapture Enable failed")?;
 
-        let _ = peer_tx
-            .send(WeaveMessage::UniversalControl {
-                action: "start".into(),
-                message: String::new(),
-                edge: opposite_edge(&edge).into(),
-                pos_norm: 0.5,
-            })
-            .await;
+        // `stop` first: a client left over from an earlier session (including peers still running an
+        // older Weave) otherwise keeps replying into a dead connection and never ACKs.
+        for msg in [uc_msg("stop", "", 0.5), uc_msg("start", opposite_edge(&edge), 0.5)] {
+            let _ = tokio::time::timeout(Duration::from_secs(2), peer_tx.send(msg)).await;
+        }
 
         let summary = format!(
             "Deskflow active: glide mouse {} to control {peer_name} (ScrollLock / double-Esc returns)",
@@ -581,7 +688,7 @@ impl UniversalControlEngine {
             peer_id,
             peer_name,
             edge,
-            bounds,
+            zones,
             peer_tx: shared_peer_tx,
             running,
             capturing,
@@ -591,6 +698,10 @@ impl UniversalControlEngine {
             signal_task,
             ei_thread: Some(ei_thread),
         });
+        if !self.is_current_epoch(generation) {
+            self.stop_server().await;
+            return Err(anyhow!("input sharing was stopped while starting"));
+        }
         Ok(summary)
     }
 
@@ -623,10 +734,11 @@ impl UniversalControlEngine {
     }
 
     pub async fn stop_server(&self) {
-        if let Some(mut srv) = self.server.lock().await.take() {
+        let taken = self.server.lock().await.take();
+        if let Some(mut srv) = taken {
             if srv.capturing.swap(false, Ordering::SeqCst) {
                 let aid = srv.activation_id.load(Ordering::SeqCst);
-                let (rx, ry) = return_cursor_pos(srv.bounds, &srv.edge, 0.5);
+                let (rx, ry) = return_cursor_pos(&srv.zones, &srv.edge, 0.5);
                 let mut rel_opts: HashMap<&str, Value<'_>> = HashMap::new();
                 rel_opts.insert("activation_id", Value::from(aid));
                 rel_opts.insert("cursor_position", Value::from((rx, ry)));
@@ -677,12 +789,18 @@ impl UniversalControlEngine {
         {
             let guard = self.client.lock().await;
             if let Some(existing) = guard.as_ref() {
-                if existing.server_peer_id == server_peer_id {
+                if existing.server_peer_id == server_peer_id && !existing.worker_task.is_finished() {
+                    // Same controller reconnected: replies must follow the new connection.
+                    if let Ok(mut slot) = existing.leave_tx.write() {
+                        *slot = leave_tx;
+                    }
+                    let _ = existing.cmd_tx.try_send(ClientCmd::ReleaseAllInputs);
                     return Ok(());
                 }
             }
         }
         self.stop_client().await;
+        let leave_tx: PeerTx = Arc::new(std::sync::RwLock::new(leave_tx));
 
         let norm_edge = if return_edge.is_empty() {
             "bottom".to_string()
@@ -691,136 +809,18 @@ impl UniversalControlEngine {
         };
 
         // Fast path: Kernel `/dev/uinput` (works on login screen, lock screen & desktop with zero popups!)
-        if let Ok(mut uinput) = crate::uinput_injector::UinputInjector::try_new() {
+        if let Ok(uinput) = crate::uinput_injector::UinputInjector::try_new() {
             let (sw, sh) = detect_primary_screen_size().await;
             info!("Deskflow /dev/uinput client ready ({sw:.0}x{sh:.0}, return_edge={norm_edge}, zero portal popups)");
 
             let in_control = Arc::new(AtomicBool::new(false));
-            let (cmd_tx, mut cmd_rx) = mpsc::channel::<ClientCmd>(64);
+            let (cmd_tx, cmd_rx) = mpsc::channel::<ClientCmd>(CLIENT_QUEUE);
             let worker_in_ctrl = Arc::clone(&in_control);
             let worker_edge = norm_edge.clone();
 
+            let worker_leave = Arc::clone(&leave_tx);
             let worker_task = tokio::spawn(async move {
-                let mut cur_edge = worker_edge;
-                let mut cx = sw / 2.0;
-                let mut cy = sh / 2.0;
-                let mut edge_overshoot: f64 = 0.0;
-
-                while let Some(first_cmd) = cmd_rx.recv().await {
-                    match first_cmd {
-                        ClientCmd::Shutdown => {
-                            uinput.release_all();
-                            break;
-                        }
-                        ClientCmd::ReleaseAllInputs => {
-                            worker_in_ctrl.store(false, Ordering::SeqCst);
-                            edge_overshoot = 0.0;
-                            uinput.release_all();
-                        }
-                        ClientCmd::Enter { edge, pos_norm } => {
-                            if !edge.is_empty() {
-                                cur_edge = edge;
-                            }
-                            let norm = pos_norm.clamp(0.05, 0.95);
-                            edge_overshoot = 0.0;
-                            match cur_edge.as_str() {
-                                "top" => { cx = norm * sw; cy = 12.0; }
-                                "bottom" => { cx = norm * sw; cy = sh - 12.0; }
-                                "left" => { cx = 12.0; cy = norm * sh; }
-                                "right" => { cx = sw - 12.0; cy = norm * sh; }
-                                _ => { cx = sw / 2.0; cy = sh / 2.0; }
-                            }
-                            uinput.warp_abs_norm(cx / sw, cy / sh);
-                            worker_in_ctrl.store(true, Ordering::SeqCst);
-                            let _ = leave_tx.try_send(WeaveMessage::UniversalControl {
-                                action: "enter_ack".into(),
-                                message: String::new(),
-                                edge: cur_edge.clone(),
-                                pos_norm: norm,
-                            });
-                        }
-                        ClientCmd::Event { kind, mut dx, mut dy, code, state } => {
-                            if !worker_in_ctrl.load(Ordering::Relaxed) && kind == "motion" {
-                                continue;
-                            }
-                            match kind.as_str() {
-                                "motion" => {
-                                    let mut deferred: Option<ClientCmd> = None;
-                                    while let Ok(next) = cmd_rx.try_recv() {
-                                        match next {
-                                            ClientCmd::Event { kind: ref k, dx: ndx, dy: ndy, .. } if k == "motion" => {
-                                                dx += ndx;
-                                                dy += ndy;
-                                            }
-                                            other => {
-                                                deferred = Some(other);
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    let raw_x = cx + dx;
-                                    let raw_y = cy + dy;
-                                    cx = raw_x.clamp(0.0, sw);
-                                    cy = raw_y.clamp(0.0, sh);
-                                    // 1:1 absolute mapping across 100% of display (zero drift,
-                                    // works identically on 1080p/1440p/4K/SDDM/KDE/GNOME!)
-                                    uinput.move_abs_norm(cx / sw, cy / sh);
-
-                                    if worker_in_ctrl.load(Ordering::Relaxed) {
-                                        let past = match cur_edge.as_str() {
-                                            "bottom" => if raw_y > sh && dy > 0.0 { raw_y - sh } else { 0.0 },
-                                            "top" => if raw_y < 0.0 && dy < 0.0 { -raw_y } else { 0.0 },
-                                            "left" => if raw_x < 0.0 && dx < 0.0 { -raw_x } else { 0.0 },
-                                            "right" => if raw_x > sw && dx > 0.0 { raw_x - sw } else { 0.0 },
-                                            _ => 0.0,
-                                        };
-                                        if past > 0.0 {
-                                            edge_overshoot += past;
-                                        } else {
-                                            edge_overshoot = 0.0;
-                                        }
-                                        if edge_overshoot >= 28.0 {
-                                            edge_overshoot = 0.0;
-                                            worker_in_ctrl.store(false, Ordering::SeqCst);
-                                            uinput.release_all();
-                                            let pos_norm = match cur_edge.as_str() {
-                                                "top" | "bottom" => (cx / sw).clamp(0.05, 0.95),
-                                                _ => (cy / sh).clamp(0.05, 0.95),
-                                            };
-                                            let _ = leave_tx.try_send(WeaveMessage::UniversalControl {
-                                                action: "leave".into(),
-                                                message: String::new(),
-                                                edge: cur_edge.clone(),
-                                                pos_norm,
-                                            });
-                                        }
-                                    }
-
-                                    if let Some(def) = deferred {
-                                        match def {
-                                            ClientCmd::Event { kind: k, dx: ddx, dy: ddy, code: c, state: s } => match k.as_str() {
-                                                "button" => uinput.button(c, s),
-                                                "scroll" => uinput.scroll(ddx, ddy),
-                                                "key" => uinput.key(c, s),
-                                                _ => {}
-                                            },
-                                            ClientCmd::ReleaseAllInputs => {
-                                                worker_in_ctrl.store(false, Ordering::SeqCst);
-                                                uinput.release_all();
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                }
-                                "button" => uinput.button(code, state),
-                                "scroll" => uinput.scroll(dx, dy),
-                                "key" => uinput.key(code, state),
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                uinput.release_all();
+                run_absolute_worker(uinput, (sw, sh), worker_edge, cmd_rx, worker_in_ctrl, worker_leave).await;
                 info!("Deskflow /dev/uinput client stopped cleanly");
             });
 
@@ -828,6 +828,7 @@ impl UniversalControlEngine {
                 server_peer_id,
                 return_edge: norm_edge,
                 in_control,
+                leave_tx,
                 cmd_tx,
                 worker_task,
             });
@@ -966,7 +967,8 @@ impl UniversalControlEngine {
         );
 
         let in_control = Arc::new(AtomicBool::new(false));
-        let (cmd_tx, mut cmd_rx) = mpsc::channel::<ClientCmd>(64);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<ClientCmd>(CLIENT_QUEUE);
+        let client_leave_tx = Arc::clone(&leave_tx);
         let worker_in_ctrl = Arc::clone(&in_control);
         let worker_edge = norm_edge.clone();
 
@@ -981,7 +983,18 @@ impl UniversalControlEngine {
             let mut pressed_buttons: HashSet<u32> = HashSet::new();
             let sp = ObjectPath::from(session_path.clone());
 
-            while let Some(first_cmd) = cmd_rx.recv().await {
+            let mut pending: Option<ClientCmd> = None;
+            loop {
+                let first_cmd = match pending.take() {
+                    Some(c) => c,
+                    None => match cmd_rx.recv().await {
+                        Some(c) => c,
+                        None => {
+                            release_all_held(&rd_proxy, &sp, &mut pressed_keys, &mut pressed_buttons).await;
+                            break;
+                        }
+                    },
+                };
                 match first_cmd {
                     ClientCmd::Shutdown => {
                         release_all_held(&rd_proxy, &sp, &mut pressed_keys, &mut pressed_buttons).await;
@@ -1055,7 +1068,7 @@ impl UniversalControlEngine {
                         }
                         worker_in_ctrl.store(true, Ordering::SeqCst);
                         // Acknowledge immediately so Server's anti-freeze watchdog knows Client is live!
-                        let _ = leave_tx.try_send(WeaveMessage::UniversalControl {
+                        send_via(&leave_tx, WeaveMessage::UniversalControl {
                             action: "enter_ack".into(),
                             message: String::new(),
                             edge: cur_edge.clone(),
@@ -1069,14 +1082,13 @@ impl UniversalControlEngine {
                         code,
                         state,
                     } => {
-                        if !worker_in_ctrl.load(Ordering::Relaxed) && kind == "motion" {
+                        if !worker_in_ctrl.load(Ordering::Relaxed) {
                             continue;
                         }
                         let empty: HashMap<&str, Value<'_>> = HashMap::new();
                         match kind.as_str() {
                             "motion" => {
                                 // Coalesce any additional back-to-back motion events already queued!
-                                let mut deferred: Option<ClientCmd> = None;
                                 while let Ok(next) = cmd_rx.try_recv() {
                                     match next {
                                         ClientCmd::Event {
@@ -1089,7 +1101,7 @@ impl UniversalControlEngine {
                                             dy += ndy;
                                         }
                                         other => {
-                                            deferred = Some(other);
+                                            pending = Some(other);
                                             break;
                                         }
                                     }
@@ -1145,25 +1157,13 @@ impl UniversalControlEngine {
                                             "top" | "bottom" => (cx / sw).clamp(0.05, 0.95),
                                             _ => (cy / sh).clamp(0.05, 0.95),
                                         };
-                                        let _ = leave_tx.try_send(WeaveMessage::UniversalControl {
+                                        send_via(&leave_tx, WeaveMessage::UniversalControl {
                                             action: "leave".into(),
                                             message: String::new(),
                                             edge: cur_edge.clone(),
                                             pos_norm,
                                         });
                                     }
-                                }
-
-                                if let Some(def) = deferred {
-                                    apply_non_motion_cmd(
-                                        &rd_proxy,
-                                        &sp,
-                                        def,
-                                        &mut pressed_keys,
-                                        &mut pressed_buttons,
-                                        &worker_in_ctrl,
-                                    )
-                                    .await;
                                 }
                             }
                             _ => {
@@ -1205,6 +1205,7 @@ impl UniversalControlEngine {
             server_peer_id,
             return_edge: norm_edge,
             in_control,
+            leave_tx: client_leave_tx,
             cmd_tx,
             worker_task,
         });
@@ -1213,44 +1214,55 @@ impl UniversalControlEngine {
 
     /// Non-blocking enqueue of `enter` onto the Client injector worker.
     pub async fn handle_client_enter(&self, edge: &str, pos_norm: f64) -> bool {
-        if let Some(cli) = self.client.lock().await.as_ref() {
-            let _ = cli.cmd_tx.try_send(ClientCmd::Enter {
-                edge: edge.to_string(),
-                pos_norm,
-            });
-            true
-        } else {
-            false
-        }
+        let Some(cmd_tx) = self.client.lock().await.as_ref().map(|c| c.cmd_tx.clone()) else {
+            return false;
+        };
+        let cmd = ClientCmd::Enter {
+            edge: edge.to_string(),
+            pos_norm,
+        };
+        matches!(
+            tokio::time::timeout(Duration::from_millis(250), cmd_tx.send(cmd)).await,
+            Ok(Ok(()))
+        )
     }
 
     pub async fn handle_release_keys(&self) {
-        if let Some(cli) = self.client.lock().await.as_ref() {
-            let _ = cli.cmd_tx.try_send(ClientCmd::ReleaseAllInputs);
+        let cmd_tx = self.client.lock().await.as_ref().map(|c| c.cmd_tx.clone());
+        if let Some(tx) = cmd_tx {
+            let _ = tokio::time::timeout(Duration::from_millis(250), tx.send(ClientCmd::ReleaseAllInputs)).await;
         }
     }
 
-    /// Non-blocking enqueue of incoming mouse/keyboard events (NEVER blocks Weave TCP reader!).
+    /// Enqueues an incoming mouse/keyboard event. Motion is shed under load; key, button and scroll
+    /// events wait briefly instead, because losing a key-up would leave the key stuck.
     pub async fn enqueue_event(&self, kind: String, dx: f64, dy: f64, code: u32, state: u32) {
-        if let Some(cli) = self.client.lock().await.as_ref() {
-            let _ = cli.cmd_tx.try_send(ClientCmd::Event {
-                kind,
-                dx,
-                dy,
-                code,
-                state,
-            });
+        let Some(cmd_tx) = self.client.lock().await.as_ref().map(|c| c.cmd_tx.clone()) else {
+            return;
+        };
+        let droppable = kind == "motion";
+        let cmd = ClientCmd::Event { kind, dx, dy, code, state };
+        if droppable {
+            let _ = cmd_tx.try_send(cmd);
+        } else {
+            let _ = tokio::time::timeout(Duration::from_millis(250), cmd_tx.send(cmd)).await;
         }
     }
 
     pub async fn stop_client(&self) {
-        if let Some(cli) = self.client.lock().await.take() {
+        let taken = self.client.lock().await.take();
+        if let Some(cli) = taken {
+            let mut worker = cli.worker_task;
             let _ = cli.cmd_tx.try_send(ClientCmd::Shutdown);
-            let _ = tokio::time::timeout(Duration::from_millis(800), cli.worker_task).await;
+            drop(cli.cmd_tx);
+            if tokio::time::timeout(Duration::from_millis(800), &mut worker).await.is_err() {
+                worker.abort();
+            }
         }
     }
 
     pub async fn stop_all(&self) {
+        self.begin_epoch();
         self.stop_server().await;
         self.stop_client().await;
     }
@@ -1308,6 +1320,140 @@ impl UniversalControlEngine {
         })
         .to_string()
     }
+}
+
+/// Commands buffered for the injector; ~1s of coalesced motion.
+const CLIENT_QUEUE: usize = 128;
+/// Deliberate push past the shared edge needed to hand the cursor back.
+const RETURN_OVERSHOOT_PX: f64 = 28.0;
+
+/// Destination for injected input (kernel uinput in production, a recorder in tests).
+trait InputSink: Send {
+    fn move_abs(&mut self, nx: f64, ny: f64);
+    fn warp(&mut self, nx: f64, ny: f64);
+    fn button(&mut self, code: u32, state: u32);
+    fn key(&mut self, code: u32, state: u32);
+    fn scroll(&mut self, dx: f64, dy: f64);
+    fn release_all(&mut self);
+}
+
+impl InputSink for crate::uinput_injector::UinputInjector {
+    fn move_abs(&mut self, nx: f64, ny: f64) {
+        self.move_abs_norm(nx, ny);
+    }
+    fn warp(&mut self, nx: f64, ny: f64) {
+        self.warp_abs_norm(nx, ny);
+    }
+    fn button(&mut self, code: u32, state: u32) {
+        Self::button(self, code, state);
+    }
+    fn key(&mut self, code: u32, state: u32) {
+        Self::key(self, code, state);
+    }
+    fn scroll(&mut self, dx: f64, dy: f64) {
+        Self::scroll(self, dx, dy);
+    }
+    fn release_all(&mut self) {
+        Self::release_all(self);
+    }
+}
+
+async fn run_absolute_worker<S: InputSink>(
+    mut sink: S,
+    (sw, sh): (f64, f64),
+    mut cur_edge: String,
+    mut cmd_rx: mpsc::Receiver<ClientCmd>,
+    in_control: Arc<AtomicBool>,
+    leave_tx: PeerTx,
+) {
+    let mut cx = sw / 2.0;
+    let mut cy = sh / 2.0;
+    let mut edge_overshoot: f64 = 0.0;
+    // Command pulled off the queue while coalescing motion; always handled next, never discarded.
+    let mut pending: Option<ClientCmd> = None;
+
+    loop {
+        let cmd = match pending.take() {
+            Some(c) => c,
+            None => match cmd_rx.recv().await {
+                Some(c) => c,
+                None => break,
+            },
+        };
+        match cmd {
+            ClientCmd::Shutdown => break,
+            ClientCmd::ReleaseAllInputs => {
+                in_control.store(false, Ordering::SeqCst);
+                edge_overshoot = 0.0;
+                sink.release_all();
+            }
+            ClientCmd::Enter { edge, pos_norm } => {
+                if !edge.is_empty() {
+                    cur_edge = edge;
+                }
+                let norm = pos_norm.clamp(0.05, 0.95);
+                edge_overshoot = 0.0;
+                (cx, cy) = match cur_edge.as_str() {
+                    "top" => (norm * sw, 12.0),
+                    "bottom" => (norm * sw, sh - 12.0),
+                    "left" => (12.0, norm * sh),
+                    "right" => (sw - 12.0, norm * sh),
+                    _ => (sw / 2.0, sh / 2.0),
+                };
+                sink.release_all();
+                sink.warp(cx / sw, cy / sh);
+                in_control.store(true, Ordering::SeqCst);
+                send_via(&leave_tx, uc_msg("enter_ack", &cur_edge, norm));
+            }
+            // Late events after control was handed back must not press anything.
+            ClientCmd::Event { .. } if !in_control.load(Ordering::SeqCst) => {}
+            ClientCmd::Event { kind, mut dx, mut dy, code, state } => match kind.as_str() {
+                "button" => sink.button(code, state),
+                "scroll" => sink.scroll(dx, dy),
+                "key" => sink.key(code, state),
+                "motion" => {
+                    while let Ok(next) = cmd_rx.try_recv() {
+                        match next {
+                            ClientCmd::Event { kind: ref k, dx: ndx, dy: ndy, .. } if k == "motion" => {
+                                dx += ndx;
+                                dy += ndy;
+                            }
+                            other => {
+                                pending = Some(other);
+                                break;
+                            }
+                        }
+                    }
+                    let (raw_x, raw_y) = (cx + dx, cy + dy);
+                    cx = raw_x.clamp(0.0, sw);
+                    cy = raw_y.clamp(0.0, sh);
+                    sink.move_abs(cx / sw, cy / sh);
+
+                    let past = match cur_edge.as_str() {
+                        "bottom" => raw_y - sh,
+                        "top" => -raw_y,
+                        "left" => -raw_x,
+                        "right" => raw_x - sw,
+                        _ => 0.0,
+                    };
+                    edge_overshoot = if past > 0.0 { edge_overshoot + past } else { 0.0 };
+                    if edge_overshoot >= RETURN_OVERSHOOT_PX {
+                        edge_overshoot = 0.0;
+                        in_control.store(false, Ordering::SeqCst);
+                        sink.release_all();
+                        let pos_norm = match cur_edge.as_str() {
+                            "top" | "bottom" => cx / sw,
+                            _ => cy / sh,
+                        };
+                        send_via(&leave_tx, uc_msg("leave", &cur_edge, pos_norm.clamp(0.05, 0.95)));
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+    in_control.store(false, Ordering::SeqCst);
+    sink.release_all();
 }
 
 async fn apply_non_motion_cmd(
@@ -1401,13 +1547,30 @@ fn run_libei_receiver_loop(
     eis_fd: c_int,
     running: Arc<AtomicBool>,
     capturing: Arc<AtomicBool>,
-    peer_tx: Arc<std::sync::RwLock<mpsc::Sender<WeaveMessage>>>,
+    peer_tx: PeerTx,
     release_tx: mpsc::Sender<f64>,
+    fault_tx: mpsc::Sender<&'static str>,
 ) {
-    let send_peer = |msg: WeaveMessage| {
-        if let Ok(tx) = peer_tx.read() {
-            let _ = tx.try_send(msg);
+    // Key/button/scroll events get a short grace period instead of being shed: a lost key-up
+    // would leave that key held on the remote PC.
+    let send_peer = |mut msg: WeaveMessage| {
+        let Some(tx) = peer_tx.read().ok().map(|t| t.clone()) else {
+            return;
+        };
+        for _ in 0..20 {
+            match tx.try_send(msg) {
+                Err(mpsc::error::TrySendError::Full(back)) => {
+                    if matches!(&back, WeaveMessage::InputEvent { kind, .. } if kind == "motion") {
+                        return;
+                    }
+                    msg = back;
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                _ => return,
+            }
         }
+        warn!("Deskflow input queue is stalled — returning cursor to this PC");
+        let _ = release_tx.try_send(0.5);
     };
     unsafe {
         let ei = (libei.ei_new_receiver)(std::ptr::null_mut());
@@ -1450,7 +1613,16 @@ fn run_libei_receiver_loop(
             }
         };
 
+        let mut was_capturing = false;
         while running.load(Ordering::Relaxed) {
+            let now_capturing = capturing.load(Ordering::Relaxed);
+            if now_capturing && !was_capturing {
+                // Modifiers may have been released locally since the last capture.
+                ctrl_down = false;
+                alt_down = false;
+                last_esc_press = None;
+            }
+            was_capturing = now_capturing;
             let poll_ms = if acc_dx != 0.0 || acc_dy != 0.0 { 4 } else { 50 };
             let mut pfd = PollFd {
                 fd,
@@ -1484,6 +1656,9 @@ fn run_libei_receiver_loop(
                         EI_EVENT_DISCONNECT => {
                             (libei.ei_event_unref)(ev);
                             (libei.ei_unref)(ei);
+                            if running.load(Ordering::SeqCst) {
+                                let _ = fault_tx.try_send("input stream disconnected");
+                            }
                             return;
                         }
                         EI_EVENT_POINTER_MOTION if capturing.load(Ordering::Relaxed) => {
@@ -1527,6 +1702,7 @@ fn run_libei_receiver_loop(
                             });
                         }
                         EI_EVENT_KEYBOARD_KEY if capturing.load(Ordering::Relaxed) => {
+                            flush_motion(&mut acc_dx, &mut acc_dy, &mut last_flush);
                             let key = (libei.ei_event_keyboard_get_key)(ev);
                             let press = (libei.ei_event_keyboard_get_key_is_press)(ev);
                             if key == KEY_LEFTCTRL || key == KEY_RIGHTCTRL {
@@ -1599,37 +1775,66 @@ fn extract_session_path(results: &HashMap<String, OwnedValue>) -> Result<OwnedOb
     Err(anyhow!("unexpected session_handle type: {val:?}"))
 }
 
-fn extract_zones_bounds(map: &HashMap<String, OwnedValue>) -> Option<ScreenRect> {
-    let val = map.get("zones")?;
-    let zones: Vec<(u32, u32, i32, i32)> = val.clone().try_into().ok()?;
+fn extract_zones(map: &HashMap<String, OwnedValue>) -> Vec<ScreenRect> {
+    let zones: Vec<ScreenRect> = map
+        .get("zones")
+        .and_then(|v| Vec::<(u32, u32, i32, i32)>::try_from(v.clone()).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(w, h, x, y)| ScreenRect {
+            x,
+            y,
+            width: w as i32,
+            height: h as i32,
+        })
+        .collect();
     if zones.is_empty() {
-        return None;
+        vec![ScreenRect::default()]
+    } else {
+        zones
     }
-    let mut min_x = i32::MAX;
-    let mut min_y = i32::MAX;
-    let mut max_x = i32::MIN;
-    let mut max_y = i32::MIN;
-    for (w, h, x, y) in zones {
-        min_x = min_x.min(x);
-        min_y = min_y.min(y);
-        max_x = max_x.max(x + w as i32);
-        max_y = max_y.max(y + h as i32);
+}
+
+fn bounding_rect(zones: &[ScreenRect]) -> ScreenRect {
+    let x = zones.iter().map(|z| z.x).min().unwrap_or(0);
+    let y = zones.iter().map(|z| z.y).min().unwrap_or(0);
+    let x2 = zones.iter().map(|z| z.x + z.width).max().unwrap_or(1920);
+    let y2 = zones.iter().map(|z| z.y + z.height).max().unwrap_or(1080);
+    ScreenRect {
+        x,
+        y,
+        width: (x2 - x).max(1),
+        height: (y2 - y).max(1),
     }
-    Some(ScreenRect {
-        x: min_x,
-        y: min_y,
-        width: (max_x - min_x).max(640),
-        height: (max_y - min_y).max(480),
+}
+
+/// True when no other monitor continues past `z`'s `edge` (barriers are only legal there).
+fn is_outer_edge(zones: &[ScreenRect], z: &ScreenRect, edge: &str) -> bool {
+    !zones.iter().any(|o| {
+        let overlap_x = o.x < z.x + z.width && z.x < o.x + o.width;
+        let overlap_y = o.y < z.y + z.height && z.y < o.y + o.height;
+        match edge {
+            "bottom" => overlap_x && o.y == z.y + z.height,
+            "left" => overlap_y && o.x + o.width == z.x,
+            "right" => overlap_y && o.x == z.x + z.width,
+            _ => overlap_x && o.y + o.height == z.y,
+        }
     })
 }
 
+/// One barrier per monitor along the outer `edge` of the layout.
+fn compute_edge_barriers(zones: &[ScreenRect], edge: &str) -> Vec<(i32, i32, i32, i32)> {
+    zones
+        .iter()
+        .filter(|z| is_outer_edge(zones, z, edge))
+        .map(|z| compute_edge_barrier(*z, edge))
+        .collect()
+}
+
 fn compute_edge_barrier(b: ScreenRect, edge: &str) -> (i32, i32, i32, i32) {
-    let x1 = b.x;
-    let y1 = b.y;
-    let x2 = b.x + b.width;
-    let y2 = b.y + b.height;
+    let (x1, y1) = (b.x, b.y);
+    let (x2, y2) = (b.x + b.width, b.y + b.height);
     match edge {
-        "top" => (x1, y1, x2 - 1, y1),
         "bottom" => (x1, y2, x2 - 1, y2),
         "left" => (x1, y1, x1, y2 - 1),
         "right" => (x2, y1, x2, y2 - 1),
@@ -1644,20 +1849,36 @@ fn normalize_edge_pos(b: ScreenRect, edge: &str, cx: f64, cy: f64) -> f64 {
     }
 }
 
-fn return_cursor_pos(b: ScreenRect, edge: &str, pos_norm: f64) -> (f64, f64) {
+/// Where to put the local cursor on return: 12px inside the monitor that owns that edge position.
+fn return_cursor_pos(zones: &[ScreenRect], edge: &str, pos_norm: f64) -> (f64, f64) {
+    let b = bounding_rect(zones);
     let n = pos_norm.clamp(0.05, 0.95);
+    let px = b.x as f64 + n * b.width as f64;
+    let py = b.y as f64 + n * b.height as f64;
+    let horizontal = matches!(edge, "left" | "right");
+    let gap = |z: &ScreenRect| {
+        let (lo, hi, p) = if horizontal {
+            (z.y as f64, (z.y + z.height) as f64, py)
+        } else {
+            (z.x as f64, (z.x + z.width) as f64, px)
+        };
+        (lo - p).max(p - (hi - 1.0)).max(0.0)
+    };
+    let z = zones
+        .iter()
+        .filter(|z| is_outer_edge(zones, z, edge))
+        .min_by(|a, c| gap(a).total_cmp(&gap(c)))
+        .copied()
+        .unwrap_or(b);
+    let (left, top) = (z.x as f64, z.y as f64);
+    let (right, bottom) = ((z.x + z.width) as f64, (z.y + z.height) as f64);
+    let cx = px.clamp(left + 12.0, (right - 12.0).max(left + 12.0));
+    let cy = py.clamp(top + 12.0, (bottom - 12.0).max(top + 12.0));
     match edge {
-        "top" => (b.x as f64 + n * b.width as f64, b.y as f64 + 12.0),
-        "bottom" => (
-            b.x as f64 + n * b.width as f64,
-            (b.y + b.height) as f64 - 12.0,
-        ),
-        "left" => (b.x as f64 + 12.0, b.y as f64 + n * b.height as f64),
-        "right" => (
-            (b.x + b.width) as f64 - 12.0,
-            b.y as f64 + n * b.height as f64,
-        ),
-        _ => (b.x as f64 + b.width as f64 / 2.0, b.y as f64 + b.height as f64 / 2.0),
+        "bottom" => (cx, bottom - 12.0),
+        "left" => (left + 12.0, cy),
+        "right" => (right - 12.0, cy),
+        _ => (cx, top + 12.0),
     }
 }
 
@@ -1679,10 +1900,7 @@ fn extract_screencast_stream(map: &HashMap<String, OwnedValue>) -> Option<(u32, 
 
 async fn detect_primary_screen_size() -> (f64, f64) {
     // 1. Try KDE Plasma kscreen-doctor (Wayland logical resolution)
-    if let Ok(out) = tokio::process::Command::new("kscreen-doctor")
-        .arg("-j")
-        .output()
-        .await
+    if let Ok(out) = crate::proc::output_timeout("kscreen-doctor", &["-j"], Duration::from_secs(2)).await
     {
         if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
             if let Some(outputs) = json.get("outputs").and_then(|o| o.as_array()) {
@@ -1703,10 +1921,7 @@ async fn detect_primary_screen_size() -> (f64, f64) {
         }
     }
     // 2. Try xrandr (GNOME XWayland / X11 fallback)
-    if let Ok(out) = tokio::process::Command::new("xrandr")
-        .arg("--current")
-        .output()
-        .await
+    if let Ok(out) = crate::proc::output_timeout("xrandr", &["--current"], Duration::from_secs(2)).await
     {
         let txt = String::from_utf8_lossy(&out.stdout);
         for line in txt.lines() {
@@ -1757,4 +1972,149 @@ async fn recv_portal_response(
         warn!("portal request returned status {code}");
     }
     Ok((code, map))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct Recorder(Arc<std::sync::Mutex<Vec<String>>>);
+    impl Recorder {
+        fn push(&self, s: String) {
+            self.0.lock().unwrap().push(s);
+        }
+        fn count(&self, needle: &str) -> usize {
+            self.0.lock().unwrap().iter().filter(|e| e.as_str() == needle).count()
+        }
+    }
+    impl InputSink for Recorder {
+        fn move_abs(&mut self, _: f64, _: f64) {
+            self.push("move".into());
+        }
+        fn warp(&mut self, _: f64, _: f64) {
+            self.push("warp".into());
+        }
+        fn button(&mut self, c: u32, s: u32) {
+            self.push(format!("button {c} {s}"));
+        }
+        fn key(&mut self, c: u32, s: u32) {
+            self.push(format!("key {c} {s}"));
+        }
+        fn scroll(&mut self, _: f64, _: f64) {
+            self.push("scroll".into());
+        }
+        fn release_all(&mut self) {
+            self.push("release".into());
+        }
+    }
+
+    fn ev(kind: &str, dy: f64, code: u32, state: u32) -> ClientCmd {
+        ClientCmd::Event { kind: kind.into(), dx: 0.0, dy, code, state }
+    }
+    fn enter() -> ClientCmd {
+        ClientCmd::Enter { edge: "bottom".into(), pos_norm: 0.5 }
+    }
+    fn actions(rx: &mut mpsc::Receiver<WeaveMessage>) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            if let WeaveMessage::UniversalControl { action, .. } = m {
+                out.push(action);
+            }
+        }
+        out
+    }
+    /// Queues every command up front (worst-case burst) and runs the worker to completion.
+    async fn run(cmds: Vec<ClientCmd>) -> (Recorder, Vec<String>) {
+        let rec = Recorder::default();
+        let (tx, rx) = mpsc::channel(CLIENT_QUEUE);
+        let (peer, mut peer_rx) = mpsc::channel(64);
+        for c in cmds {
+            tx.try_send(c).ok().unwrap();
+        }
+        drop(tx);
+        run_absolute_worker(
+            rec.clone(),
+            (1920.0, 1080.0),
+            "bottom".into(),
+            rx,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(std::sync::RwLock::new(peer)),
+        )
+        .await;
+        let acts = actions(&mut peer_rx);
+        (rec, acts)
+    }
+
+    #[tokio::test]
+    async fn enter_queued_behind_motion_is_still_acked() {
+        let (_, acts) = run(vec![enter(), ev("motion", -5.0, 0, 0), enter()]).await;
+        assert_eq!(acts, ["enter_ack", "enter_ack"]);
+    }
+
+    #[tokio::test]
+    async fn keys_behind_motion_are_kept_and_late_keys_ignored() {
+        let (rec, acts) = run(vec![
+            enter(),
+            ev("motion", -5.0, 0, 0),
+            ev("key", 0.0, 30, 1),
+            ev("motion", 500.0, 0, 0), // pushes past the bottom edge -> leave
+            ev("key", 0.0, 31, 1),     // still in flight when control ended
+        ])
+        .await;
+        assert_eq!(acts, ["enter_ack", "leave"]);
+        assert_eq!(rec.count("key 30 1"), 1);
+        assert_eq!(rec.count("key 31 1"), 0);
+        assert_eq!(rec.0.lock().unwrap().last().unwrap(), "release");
+    }
+
+    #[tokio::test]
+    async fn restarted_client_replies_on_the_new_connection() {
+        let engine = UniversalControlEngine::new();
+        let (old_tx, old_rx) = mpsc::channel(8);
+        let (new_tx, mut new_rx) = mpsc::channel(8);
+        let leave_tx: PeerTx = Arc::new(std::sync::RwLock::new(old_tx));
+        let (cmd_tx, cmd_rx) = mpsc::channel(CLIENT_QUEUE);
+        let in_control = Arc::new(AtomicBool::new(false));
+        let worker_task = tokio::spawn(run_absolute_worker(
+            Recorder::default(),
+            (1920.0, 1080.0),
+            "bottom".into(),
+            cmd_rx,
+            Arc::clone(&in_control),
+            Arc::clone(&leave_tx),
+        ));
+        *engine.client.lock().await = Some(ActiveRemoteClient {
+            server_peer_id: "laptop".into(),
+            return_edge: "bottom".into(),
+            in_control,
+            leave_tx,
+            cmd_tx,
+            worker_task,
+        });
+        drop(old_rx); // the first connection dies
+
+        engine.start_client("laptop".into(), "bottom".into(), new_tx).await.unwrap();
+        assert!(engine.handle_client_enter("bottom", 0.5).await);
+        let msg = tokio::time::timeout(Duration::from_secs(2), new_rx.recv()).await.unwrap().unwrap();
+        assert!(matches!(msg, WeaveMessage::UniversalControl { action, .. } if action == "enter_ack"));
+        engine.stop_client().await;
+    }
+
+    #[test]
+    fn barriers_follow_the_outer_edge_of_each_monitor() {
+        let a = ScreenRect { x: 0, y: 0, width: 1707, height: 1067 };
+        assert_eq!(compute_edge_barriers(&[a], "top"), [(0, 0, 1706, 0)]);
+        assert_eq!(compute_edge_barriers(&[a], "right"), [(1707, 0, 1707, 1066)]);
+
+        // Second monitor to the right and 200px lower: both keep their own top edge...
+        let b = ScreenRect { x: 1707, y: 200, width: 1920, height: 1080 };
+        let zones = [a, b];
+        assert_eq!(compute_edge_barriers(&zones, "top"), [(0, 0, 1706, 0), (1707, 200, 3626, 200)]);
+        // ...but the seam between them is not an outer edge.
+        assert_eq!(compute_edge_barriers(&zones, "right"), [(3627, 200, 3627, 1279)]);
+        // The cursor returns onto the monitor that owns that position.
+        assert_eq!(return_cursor_pos(&zones, "top", 0.9).1, 212.0);
+        assert_eq!(return_cursor_pos(&zones, "top", 0.1).1, 12.0);
+    }
 }
