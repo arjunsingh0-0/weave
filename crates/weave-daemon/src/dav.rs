@@ -10,6 +10,8 @@ use tokio::process::Command;
 use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
+use weave_protocol::SecureStream;
+
 use crate::state::{PeerFileServerEndpoint, WeaveCore};
 
 pub const WEBDAV_PORT: u16 = 42429;
@@ -420,21 +422,20 @@ async fn fetch_json<T: serde::de::DeserializeOwned>(
     ep: &PeerFileServerEndpoint,
     path: &str,
 ) -> Result<T> {
-    let mut sock = tokio::time::timeout(
+    let sock = tokio::time::timeout(
         Duration::from_secs(5),
         TcpStream::connect((ep.host_ip.as_str(), ep.port)),
     )
     .await??;
 
-    let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {}:{}\r\nX-Weave-Token: {}\r\nConnection: close\r\n\r\n",
-        ep.host_ip, ep.port, ep.token
-    );
-    sock.write_all(req.as_bytes()).await?;
-    sock.flush().await?;
+    let mut sock = SecureStream::connect(sock, &ep.token).await?;
+    sock.write_all(format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes()).await?;
+    sock.finish().await?;
 
     let mut raw = Vec::new();
-    sock.read_to_end(&mut raw).await?;
+    while let Some(chunk) = sock.read_chunk().await? {
+        raw.extend_from_slice(&chunk);
+    }
     let sep = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -443,14 +444,14 @@ async fn fetch_json<T: serde::de::DeserializeOwned>(
     Ok(serde_json::from_slice(body)?)
 }
 
-/// Zero-copy binary HTTP proxy straight from Android port 42422 to Nautilus GVfs!
+/// Decrypting HTTP proxy straight from Android port 42422 to Nautilus GVfs!
 async fn proxy_binary_http(
     ep: &PeerFileServerEndpoint,
     method: &str,
     path: &str,
     client: &mut TcpStream,
 ) -> Result<()> {
-    let mut upstream = match tokio::time::timeout(
+    let upstream = match tokio::time::timeout(
         Duration::from_secs(5),
         TcpStream::connect((ep.host_ip.as_str(), ep.port)),
     )
@@ -460,14 +461,13 @@ async fn proxy_binary_http(
         _ => return send_404(client).await,
     };
 
-    let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nX-Weave-Token: {}\r\nConnection: close\r\n\r\n",
-        ep.host_ip, ep.port, ep.token
-    );
-    upstream.write_all(req.as_bytes()).await?;
-    upstream.flush().await?;
+    let mut upstream = SecureStream::connect(upstream, &ep.token).await?;
+    upstream.write_all(format!("{method} {path} HTTP/1.1\r\n\r\n").as_bytes()).await?;
+    upstream.finish().await?;
 
-    let _ = tokio::io::copy(&mut upstream, client).await?;
+    while let Some(chunk) = upstream.read_chunk().await? {
+        client.write_all(&chunk).await?;
+    }
     Ok(())
 }
 

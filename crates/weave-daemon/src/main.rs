@@ -140,7 +140,7 @@ async fn main() -> Result<()> {
         weave_daemon::fuse_fs::WeaveFuseFs::mount(Arc::clone(&core), tokio::runtime::Handle::current())
     };
     if !args.login_screen {
-        weave_daemon::ble::spawn_ble_continuity_monitor(Arc::clone(&core));
+        weave_daemon::ble::spawn_ble_continuity_monitor();
     }
 
     // Start D-Bus session service for KDE Plasma 6, GNOME Shell, Settings, Dolphin/Nautilus & CLI

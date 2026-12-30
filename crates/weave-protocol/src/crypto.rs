@@ -115,55 +115,112 @@ pub fn derive_sas_code(pubkey_a: &str, pubkey_b: &str, shared_secret: &[u8; 32])
     format!("{:03} {:03}", num / 1000, num % 1000)
 }
 
-/// Symmetric ChaCha20-Poly1305 bidirectional session cipher with directional HKDF subkeys
-/// and monotonically increasing 96-bit nonces to prevent replay and nonce reuse.
+/// One direction of a session: a ChaCha20-Poly1305 key with a monotonically increasing 96-bit
+/// nonce, which prevents replay and nonce reuse.
+struct DirectionalCipher {
+    cipher: ChaCha20Poly1305,
+    counter: u64,
+}
+
+impl DirectionalCipher {
+    fn new(key: &[u8; 32]) -> Self {
+        Self { cipher: ChaCha20Poly1305::new(key.into()), counter: 0 }
+    }
+
+    fn next_nonce(&mut self) -> Result<Nonce> {
+        let nonce = counter_to_nonce(self.counter);
+        self.counter = self
+            .counter
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("nonce overflow"))?;
+        Ok(nonce)
+    }
+}
+
+/// Sending half of a [`SessionCipher`].
+pub struct SealingCipher(DirectionalCipher);
+
+impl SealingCipher {
+    pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        let nonce = self.0.next_nonce()?;
+        self.0
+            .cipher
+            .encrypt(&nonce, plaintext)
+            .map_err(|_| anyhow!("AEAD encryption failed"))
+    }
+}
+
+/// Receiving half of a [`SessionCipher`].
+pub struct OpeningCipher(DirectionalCipher);
+
+impl OpeningCipher {
+    pub fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>> {
+        let nonce = self.0.next_nonce()?;
+        self.0
+            .cipher
+            .decrypt(&nonce, ciphertext)
+            .map_err(|_| anyhow!("AEAD decryption failed"))
+    }
+}
+
+/// Bidirectional ChaCha20-Poly1305 session cipher with directional HKDF subkeys.
 pub struct SessionCipher {
-    tx_cipher: ChaCha20Poly1305,
-    rx_cipher: ChaCha20Poly1305,
-    tx_counter: u64,
-    rx_counter: u64,
+    tx: SealingCipher,
+    rx: OpeningCipher,
 }
 
 impl SessionCipher {
     pub fn from_shared_secret(shared_secret: &[u8; 32], is_initiator: bool) -> Result<Self> {
-        let hk = Hkdf::<Sha256>::new(Some(b"weave-session-salt-v1"), shared_secret);
+        Self::derive(
+            shared_secret,
+            b"weave-session-salt-v1",
+            b"weave-c2s-key",
+            b"weave-s2c-key",
+            is_initiator,
+        )
+    }
+
+    pub(crate) fn derive(
+        secret: &[u8],
+        salt: &[u8],
+        c2s_info: &[u8],
+        s2c_info: &[u8],
+        is_initiator: bool,
+    ) -> Result<Self> {
+        let hk = Hkdf::<Sha256>::new(Some(salt), secret);
         let mut c2s = [0u8; 32];
         let mut s2c = [0u8; 32];
-        hk.expand(b"weave-c2s-key", &mut c2s)
+        hk.expand(c2s_info, &mut c2s)
             .map_err(|_| anyhow!("HKDF expand failed"))?;
-        hk.expand(b"weave-s2c-key", &mut s2c)
+        hk.expand(s2c_info, &mut s2c)
             .map_err(|_| anyhow!("HKDF expand failed"))?;
-
         let (tx_key, rx_key) = if is_initiator { (c2s, s2c) } else { (s2c, c2s) };
         Ok(Self {
-            tx_cipher: ChaCha20Poly1305::new((&tx_key).into()),
-            rx_cipher: ChaCha20Poly1305::new((&rx_key).into()),
-            tx_counter: 0,
-            rx_counter: 0,
+            tx: SealingCipher(DirectionalCipher::new(&tx_key)),
+            rx: OpeningCipher(DirectionalCipher::new(&rx_key)),
         })
     }
 
     pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
-        let nonce = counter_to_nonce(self.tx_counter);
-        self.tx_counter = self
-            .tx_counter
-            .checked_add(1)
-            .ok_or_else(|| anyhow!("tx nonce overflow"))?;
-        self.tx_cipher
-            .encrypt(&nonce, plaintext)
-            .map_err(|_| anyhow!("AEAD encryption failed"))
+        self.tx.encrypt(plaintext)
     }
 
     pub fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>> {
-        let nonce = counter_to_nonce(self.rx_counter);
-        self.rx_counter = self
-            .rx_counter
-            .checked_add(1)
-            .ok_or_else(|| anyhow!("rx nonce overflow"))?;
-        self.rx_cipher
-            .decrypt(&nonce, ciphertext)
-            .map_err(|_| anyhow!("AEAD decryption failed"))
+        self.rx.decrypt(ciphertext)
     }
+
+    pub fn split(self) -> (SealingCipher, OpeningCipher) {
+        (self.tx, self.rx)
+    }
+}
+
+/// Value unique to one session, known only to its two ends. Used to tie later proofs to it.
+pub fn derive_channel_binding(shared_secret: &[u8; 32]) -> Result<[u8; 32]> {
+    let hk = Hkdf::<Sha256>::new(Some(b"weave-session-salt-v1"), shared_secret);
+    let mut out = [0u8; 32];
+    hk.expand(b"weave-channel-binding-v2", &mut out)
+        .map_err(|_| anyhow!("HKDF expand failed"))?;
+    Ok(out)
 }
 
 fn counter_to_nonce(counter: u64) -> Nonce {

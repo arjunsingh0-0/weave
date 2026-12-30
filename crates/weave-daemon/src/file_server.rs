@@ -2,13 +2,16 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 use uuid::Uuid;
+use weave_protocol::SecureStream;
 
 pub const LINUX_FILE_SERVER_PORT: u16 = 42422;
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const MAX_REQUEST_BYTES: usize = 16 * 1024;
 
 #[derive(Clone)]
 struct MediaEntry {
@@ -24,7 +27,7 @@ struct MediaEntry {
 /// High-speed authenticated binary HTTP file & photo album server for Linux-to-Linux `~/Weave`!
 ///
 /// Implements the exact same `/albums`, `/album`, `/downloads`, `/media`, `/download` wire API as
-/// Android's `WeaveFileServer.kt` (authenticated by a per-session 256-bit `X-Weave-Token`), so
+/// Android's `WeaveFileServer.kt` inside `SecureStream` (keyed by a per-run 256-bit token), so
 /// CachyOS Dolphin and Ubuntu GNOME Files browse each other's `~/Pictures` and `~/Downloads`
 /// with native thumbnails at full gigabit/Wi-Fi speed!
 pub struct LinuxFileServer {
@@ -72,35 +75,21 @@ impl LinuxFileServer {
     }
 
     async fn handle_client(&self, sock: TcpStream) -> anyhow::Result<()> {
-        let (read_half, mut write_half) = sock.into_split();
-        let mut reader = BufReader::new(read_half);
+        // Only a peer holding our token can produce a request that decrypts.
+        let (mut stream, request) =
+            tokio::time::timeout(REQUEST_TIMEOUT, read_request(sock, &self.token)).await??;
+        self.respond(&mut stream, &request).await?;
+        stream.finish().await
+    }
 
-        let mut req_line = String::new();
-        if reader.read_line(&mut req_line).await? == 0 {
-            return Ok(());
-        }
-        let mut parts = req_line.split_whitespace();
+    async fn respond(
+        &self,
+        out: &mut SecureStream<TcpStream>,
+        request: &str,
+    ) -> anyhow::Result<()> {
+        let mut parts = request.split_whitespace();
         let method = parts.next().unwrap_or("GET").to_string();
         let target = parts.next().unwrap_or("/").to_string();
-
-        let mut auth_token = None;
-        loop {
-            let mut line = String::new();
-            let n = reader.read_line(&mut line).await?;
-            if n == 0 || line == "\r\n" || line == "\n" {
-                break;
-            }
-            if let Some((k, v)) = line.split_once(':') {
-                if k.trim().eq_ignore_ascii_case("X-Weave-Token") {
-                    auth_token = Some(v.trim().to_string());
-                }
-            }
-        }
-
-        if auth_token.as_deref() != Some(self.token.as_str()) {
-            write_response(&mut write_half, "403 Forbidden", "text/plain", b"Unauthorized").await?;
-            return Ok(());
-        }
 
         let (path, query_str) = target.split_once('?').unwrap_or((&target, ""));
         let query = parse_query(query_str);
@@ -120,7 +109,7 @@ impl LinuxFileServer {
                     .map(|(name, count)| serde_json::json!({ "name": name, "count": count }))
                     .collect();
                 let body = serde_json::to_vec(&json)?;
-                write_response(&mut write_half, "200 OK", "application/json; charset=utf-8", &body).await?;
+                write_response(out, "200 OK", "application/json; charset=utf-8", &body).await?;
             }
             "/album" => {
                 let album_name = query.get("name").cloned().unwrap_or_default();
@@ -140,7 +129,7 @@ impl LinuxFileServer {
                     })
                     .collect();
                 let body = serde_json::to_vec(&json)?;
-                write_response(&mut write_half, "200 OK", "application/json; charset=utf-8", &body).await?;
+                write_response(out, "200 OK", "application/json; charset=utf-8", &body).await?;
             }
             "/downloads" => {
                 let dl_dir = dirs::download_dir().unwrap_or_else(|| PathBuf::from("."));
@@ -170,7 +159,7 @@ impl LinuxFileServer {
                     }
                 }
                 let body = serde_json::to_vec(&items)?;
-                write_response(&mut write_half, "200 OK", "application/json; charset=utf-8", &body).await?;
+                write_response(out, "200 OK", "application/json; charset=utf-8", &body).await?;
             }
             "/media" => {
                 let id = query.get("id").and_then(|s| s.parse::<i64>().ok());
@@ -179,9 +168,9 @@ impl LinuxFileServer {
                     None => None,
                 };
                 if let Some(p) = file_path {
-                    stream_file(&mut write_half, &p, head_only).await?;
+                    stream_file(out, &p, head_only).await?;
                 } else {
-                    write_response(&mut write_half, "404 Not Found", "text/plain", b"not found").await?;
+                    write_response(out, "404 Not Found", "text/plain", b"not found").await?;
                 }
             }
             "/download" => {
@@ -193,13 +182,13 @@ impl LinuxFileServer {
                 let dl_dir = dirs::download_dir().unwrap_or_else(|| PathBuf::from("."));
                 let p = dl_dir.join(safe_name);
                 if !safe_name.is_empty() && p.is_file() {
-                    stream_file(&mut write_half, &p, head_only).await?;
+                    stream_file(out, &p, head_only).await?;
                 } else {
-                    write_response(&mut write_half, "404 Not Found", "text/plain", b"not found").await?;
+                    write_response(out, "404 Not Found", "text/plain", b"not found").await?;
                 }
             }
             _ => {
-                write_response(&mut write_half, "404 Not Found", "text/plain", b"not found").await?;
+                write_response(out, "404 Not Found", "text/plain", b"not found").await?;
             }
         }
         Ok(())
@@ -226,6 +215,24 @@ impl LinuxFileServer {
         *self.index.write().await = map;
         entries
     }
+}
+
+async fn read_request(
+    sock: TcpStream,
+    token: &str,
+) -> anyhow::Result<(SecureStream<TcpStream>, String)> {
+    let mut stream = SecureStream::accept(sock, token).await?;
+    let mut raw = Vec::new();
+    while !raw.ends_with(b"\r\n\r\n") {
+        let Some(chunk) = stream.read_chunk().await? else {
+            break;
+        };
+        raw.extend_from_slice(&chunk);
+        if raw.len() > MAX_REQUEST_BYTES {
+            anyhow::bail!("request too large");
+        }
+    }
+    Ok((stream, String::from_utf8_lossy(&raw).into_owned()))
 }
 
 fn collect_dir(
@@ -297,7 +304,7 @@ fn guess_mime(p: &Path) -> String {
 }
 
 async fn write_response(
-    out: &mut tokio::net::tcp::OwnedWriteHalf,
+    out: &mut SecureStream<TcpStream>,
     status: &str,
     content_type: &str,
     body: &[u8],
@@ -308,12 +315,11 @@ async fn write_response(
     );
     out.write_all(hdr.as_bytes()).await?;
     out.write_all(body).await?;
-    out.flush().await?;
     Ok(())
 }
 
 async fn stream_file(
-    out: &mut tokio::net::tcp::OwnedWriteHalf,
+    out: &mut SecureStream<TcpStream>,
     path: &Path,
     head_only: bool,
 ) -> anyhow::Result<()> {
@@ -335,7 +341,6 @@ async fn stream_file(
             out.write_all(&buf[..n]).await?;
         }
     }
-    out.flush().await?;
     Ok(())
 }
 

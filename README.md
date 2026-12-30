@@ -60,9 +60,15 @@ sudo apt install ./weave-gnome_0.1.0_amd64.deb
 - **Phase 4**: Instant Hotspot (Android LocalOnlyHotspot → NetworkManager auto-connect) & Proximity Auto-Lock/Unlock (`org.gnome.ScreenSaver` / `loginctl` + PAM helper in `integrations/pam/weave-proximity-check.sh`).
 - **Phase 5**: Rich PNG image clipboard sync (`St.Clipboard`), native FUSE3 `~/Weave` Phone Albums browser in GNOME Files, and portable Ubuntu `.deb` packager (`packaging/debian/build-deb.sh`).
 
-## Next Up (Phase 6 Roadmap)
-1. **Universal Control (Desktop ↔ Laptop Mouse & Keyboard Sharing)**: Glide your mouse off the screen edge between CachyOS Laptop and Ubuntu Desktop with shared keyboard & clipboard using native GNOME Wayland `xdg-desktop-portal` (`InputCapture` + `RemoteDesktop` / `libei`).
-2. **Desktop ↔ Laptop Webcam Sharing**: Share your laptop/desktop webcam over Weave into the other machine's `v4l2loopback` virtual camera (same pipeline as Continuity Camera).
-3. **Linux-to-Linux `~/Weave` File Server & First-Pair Timing Fix**: Browse Pictures & Downloads directly between CachyOS and Ubuntu in GNOME Files, and send `FileServerInfo` strictly after `PairAccept`.
-4. **Routerless P2P Polish**: Seamless Wi-Fi Direct / BLE link without needing a shared router.
-5. **GitHub Repo & Seamless Auto-Updates**: Push Weave to GitHub with GitHub Actions CI building release artifacts (`.deb` for Ubuntu, CachyOS/Arch package, and signed Android APK) plus built-in update notifications & one-click updater (`weave update` + in-app updater in `weave-settings` and Android) so all 3 devices stay up to date without manual reinstalls.
+- **Phase 6**: Universal Control mouse and keyboard sharing (including the login screen), PC-to-PC webcam sharing, Linux-to-Linux `~/Weave` file browsing, Tailscale cross-network linking, and GitHub release auto-updates.
+
+## Security Model
+- A device is trusted only after you accept its pairing request, or after both devices prove they know the same Mesh Passphrase inside an encrypted session. Its public key is then pinned.
+- File browsing (port 42422) is encrypted with keys derived from a token shared over the control channel.
+- Updates are checked against the release's `SHA256SUMS.txt`. Releases are not yet signed.
+- Audio Relay (UDP 42423) is **not** encrypted yet. Use it only on networks you trust.
+
+All devices should run the same version: file browsing and Mesh Passphrase linking do not work between protocol v1 and v2 devices.
+
+## What's Next
+See [ROADMAP.md](ROADMAP.md).

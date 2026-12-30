@@ -18,6 +18,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.telecom.TelecomManager
@@ -33,9 +34,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import org.weave.android.protocol.DeviceIdentity
 import org.weave.android.protocol.EncryptedChannel
+import org.weave.android.protocol.HandshakeResult
 import org.weave.android.protocol.PeerDeviceInfo
 import org.weave.android.protocol.WEAVE_DISCOVERY_MAGIC
 import org.weave.android.protocol.WEAVE_DISCOVERY_PORT
@@ -44,6 +47,7 @@ import org.weave.android.protocol.WEAVE_PROTOCOL_VERSION
 import org.weave.android.protocol.WEAVE_TCP_PORT
 import org.weave.android.protocol.WeaveCrypto
 import org.weave.android.protocol.WeaveHandshake
+import org.weave.android.protocol.WeaveMesh
 import java.io.File
 import java.io.FileOutputStream
 import java.net.DatagramPacket
@@ -96,7 +100,17 @@ class WeaveService : Service() {
         var channel: EncryptedChannel?,
         var sessionId: Long = 0L,
         var pairingPending: Boolean = false,
+        /** Public key we sent a pair_request to. Only a pair_accept from this key is honoured. */
+        var pairRequestedKey: String? = null,
     )
+
+    /** Facts about one session, fixed by its handshake. Trust decisions use only these. */
+    private class SessionContext(hs: HandshakeResult) {
+        val peerKeyB64 = hs.peer.publicKeyB64
+        val channelBinding = hs.channelBinding
+        val isInitiator = hs.isInitiator
+        val meshProofSeen = AtomicBoolean(false)
+    }
 
     private data class IncomingFile(
         val file: File,
@@ -116,6 +130,9 @@ class WeaveService : Service() {
     private val trustedKeys = ConcurrentHashMap<String, String>()
     private val connectingPeers = ConcurrentHashMap.newKeySet<String>()
     private val sessionSeq = AtomicLong(1L)
+    private val meshFailureLock = Any()
+    private var meshFailureWindowStart = 0L
+    private var meshFailures = 0
     private val incomingFiles = ConcurrentHashMap<String, IncomingFile>()
     private val outgoingFiles = ConcurrentHashMap<String, OutgoingFile>()
     private var multicastLock: WifiManager.MulticastLock? = null
@@ -143,8 +160,7 @@ class WeaveService : Service() {
             }
         }
         bleContinuity = WeaveBleContinuity(applicationContext).also {
-            val key = getSharedPreferences("weave_prefs", Context.MODE_PRIVATE).getString("mesh_account_key", null)
-            it.startAdvertising(key)
+            it.startAdvertising()
         }
         fileServer = WeaveFileServer(applicationContext).also { it.start() }
         audioRelay = WeaveAudioRelay(applicationContext)
@@ -325,7 +341,6 @@ class WeaveService : Service() {
     private fun localInfo(): PeerDeviceInfo {
         val bm = getSystemService(BatteryManager::class.java)
         val bat = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)?.takeIf { it in 0..100 }
-        val pass = getSharedPreferences("weave_prefs", Context.MODE_PRIVATE).getString("mesh_account_key", null)
         val tsAddr = detectLocalTailscaleIp()
         return PeerDeviceInfo(
             deviceId = identity.deviceId,
@@ -334,7 +349,6 @@ class WeaveService : Service() {
             osName = "Android ${Build.VERSION.RELEASE}",
             publicKeyB64 = identity.verifyingKeyB64,
             batteryPercent = bat,
-            meshTag = org.weave.android.protocol.deriveMeshTagHex(pass),
             altAddresses = if (tsAddr != null) listOf(tsAddr) else emptyList(),
         )
     }
@@ -348,7 +362,7 @@ class WeaveService : Service() {
                     scope.launch {
                         runCatching {
                             val hs = WeaveHandshake.performServer(sock, identity, localInfo())
-                            registerSession(hs.peer, hs.sasCode, sock.inetAddress.hostAddress, hs.channel)
+                            registerSession(hs, sock.inetAddress.hostAddress)
                         }
                     }
                 }
@@ -412,7 +426,17 @@ class WeaveService : Service() {
                         val existing = peers.computeIfAbsent(peerId) {
                             PeerSession(info, addr, null, null)
                         }
-                        existing.info = info
+                        // Beacons are unauthenticated: never let one replace the identity that a
+                        // live session proved in its handshake.
+                        if (existing.channel == null) {
+                            if (existing.info.publicKeyB64 != info.publicKeyB64) existing.pairingPending = false
+                            existing.info = info
+                        } else if (existing.info.publicKeyB64 == info.publicKeyB64) {
+                            existing.info = existing.info.copy(
+                                deviceName = info.deviceName,
+                                batteryPercent = info.batteryPercent,
+                            )
+                        }
                         existing.address = addr
                         publishPeerList()
 
@@ -450,7 +474,7 @@ class WeaveService : Service() {
             val sock = Socket()
             sock.connect(java.net.InetSocketAddress(host, port), 4000)
             val hs = WeaveHandshake.performClient(sock, identity, localInfo())
-            registerSession(hs.peer, hs.sasCode, address, hs.channel)
+            registerSession(hs, address)
             _statusFlow.value = "Connected to ${hs.peer.deviceName} • SAS [${hs.sasCode}]"
             peers[hs.peer.deviceId]
         } catch (e: Exception) {
@@ -460,27 +484,65 @@ class WeaveService : Service() {
         }
     }
 
-    private fun registerSession(
-        peer: PeerDeviceInfo,
-        sas: String,
-        address: String?,
-        channel: EncryptedChannel,
-    ) {
+    private fun isTrustedKey(deviceId: String, keyB64: String) = trustedKeys[deviceId] == keyB64
+
+    private fun meshKey(): ByteArray? = WeaveMesh.deriveKey(
+        getSharedPreferences("weave_prefs", Context.MODE_PRIVATE).getString("mesh_account_key", null),
+    )
+
+    private fun sendMeshProof(channel: EncryptedChannel, proof: ByteArray) {
+        channel.sendJson(
+            JSONObject().put("type", "mesh_proof").put("proof_b64", Base64.encodeToString(proof, Base64.NO_WRAP)),
+        )
+    }
+
+    /** Mirrors Rust `WeaveCore::handle_mesh_proof`. */
+    private fun handleMeshProof(peerId: String, ctx: SessionContext, proofB64: String) {
+        if (ctx.meshProofSeen.getAndSet(true)) return
+        // At most 5 wrong proofs a minute across all peers, to stop online guessing.
+        synchronized(meshFailureLock) {
+            val now = SystemClock.elapsedRealtime()
+            if (now - meshFailureWindowStart > 60_000L) {
+                meshFailureWindowStart = now
+                meshFailures = 0
+            }
+            if (meshFailures >= 5) return
+        }
+        val key = meshKey() ?: return
+        val own = identity.verifyingKeyB64
+        val (initiator, responder) = if (ctx.isInitiator) own to ctx.peerKeyB64 else ctx.peerKeyB64 to own
+        val prover = if (ctx.isInitiator) WeaveMesh.RESPONDER else WeaveMesh.INITIATOR
+        val expected = WeaveMesh.proof(key, prover, ctx.channelBinding, initiator, responder)
+        val actual = runCatching { Base64.decode(proofB64, Base64.NO_WRAP) }.getOrDefault(ByteArray(0))
+        if (!WeaveMesh.verify(expected, actual)) {
+            synchronized(meshFailureLock) { meshFailures++ }
+            Log.w("Weave", "Mesh Passphrase proof from $peerId did not match")
+            return
+        }
+        val session = peers[peerId] ?: return
+        if (session.info.publicKeyB64 != ctx.peerKeyB64) return
+        if (!ctx.isInitiator) {
+            session.channel?.let {
+                sendMeshProof(it, WeaveMesh.proof(key, WeaveMesh.RESPONDER, ctx.channelBinding, initiator, responder))
+            }
+        }
+        if (!isTrustedKey(peerId, ctx.peerKeyB64)) {
+            trustPeer(session.info)
+            savePeerAddresses(peerId, session.address, session.info.altAddresses)
+            _statusFlow.value = "Linked ${session.info.deviceName} via Mesh Passphrase"
+        }
+    }
+
+    private fun registerSession(hs: HandshakeResult, address: String?) {
+        val peer = hs.peer
+        val sas = hs.sasCode
+        val channel = hs.channel
+        val ctx = SessionContext(hs)
         val pinned = trustedKeys[peer.deviceId]
         if (pinned != null && pinned != peer.publicKeyB64) {
             channel.close()
             return
         }
-        // Weave Mesh Passphrase Auto-Trust: if both devices share the same Mesh Passphrase tag,
-        // automatically trust and save into the encrypted mesh (Apple Account Continuity style)!
-        val myPass = getSharedPreferences("weave_prefs", Context.MODE_PRIVATE).getString("mesh_account_key", null)
-        val myTag = org.weave.android.protocol.deriveMeshTagHex(myPass)
-        if (myTag != null && myTag == peer.meshTag && !trustedKeys.containsKey(peer.deviceId)) {
-            trustedKeys[peer.deviceId] = peer.publicKeyB64
-            saveTrusted()
-            _statusFlow.value = "Auto-trusted ${peer.deviceName} via Mesh Passphrase"
-        }
-
         // Persist BOTH LAN and Tailscale alt_addresses for instant cross-network failover!
         if (trustedKeys.containsKey(peer.deviceId)) {
             savePeerAddresses(peer.deviceId, address, peer.altAddresses)
@@ -490,6 +552,10 @@ class WeaveService : Service() {
             PeerSession(peer, address, sas, channel, mySessionId)
         }
         val oldChannel = session.channel
+        if (session.info.publicKeyB64 != peer.publicKeyB64) {
+            // A different identity now holds this device ID: drop any prompt the old one raised.
+            session.pairingPending = false
+        }
         session.info = peer
         session.sasCode = sas
         session.channel = channel
@@ -505,11 +571,29 @@ class WeaveService : Service() {
             sendFileServerInfo(channel)
         }
 
+        // The side that dialled proves the passphrase first; the other answers only a valid proof,
+        // so a stranger connecting to us learns nothing they could test guesses against.
+        if (hs.isInitiator && peer.protocolVersion >= 2) {
+            scope.launch {
+                runCatching {
+                    val key = meshKey() ?: return@launch
+                    val proof = WeaveMesh.proof(
+                        key,
+                        WeaveMesh.INITIATOR,
+                        ctx.channelBinding,
+                        identity.verifyingKeyB64,
+                        ctx.peerKeyB64,
+                    )
+                    sendMeshProof(channel, proof)
+                }
+            }
+        }
+
         scope.launch {
             try {
                 while (true) {
                     val msg = channel.recvJson() ?: break
-                    handleIncomingMessage(peer.deviceId, msg)
+                    handleIncomingMessage(peer.deviceId, ctx, msg)
                 }
             } finally {
                 // Only clear session state if no newer session superseded this socket!
@@ -522,14 +606,15 @@ class WeaveService : Service() {
         }
     }
 
-    private fun handleIncomingMessage(peerId: String, msg: JSONObject) {
+    private fun handleIncomingMessage(peerId: String, ctx: SessionContext, msg: JSONObject) {
         val type = msg.optString("type")
-        val isTrusted = trustedKeys.containsKey(peerId)
+        val isTrusted = isTrustedKey(peerId, ctx.peerKeyB64)
 
         when (type) {
             "pair_request" -> {
                 val dev = PeerDeviceInfo.fromJson(msg.getJSONObject("device"))
-                peers[peerId]?.let {
+                if (dev.deviceId != peerId || dev.publicKeyB64 != ctx.peerKeyB64) return
+                peers[peerId]?.takeIf { it.info.publicKeyB64 == ctx.peerKeyB64 }?.let {
                     it.info = dev
                     it.pairingPending = true
                 }
@@ -537,13 +622,26 @@ class WeaveService : Service() {
             }
             "pair_accept" -> {
                 val dev = PeerDeviceInfo.fromJson(msg.getJSONObject("device"))
+                if (dev.deviceId != peerId || dev.publicKeyB64 != ctx.peerKeyB64) return
+                // Only an answer to a request the user made here counts as pairing.
+                val session = peers[peerId]
+                if (session == null || session.pairRequestedKey != ctx.peerKeyB64) {
+                    Log.w("Weave", "Ignoring pair_accept from $peerId that was never requested")
+                    return
+                }
+                session.pairRequestedKey = null
                 trustPeer(dev)
             }
+            "mesh_proof" -> handleMeshProof(peerId, ctx, msg.optString("proof_b64"))
             "pair_reject" -> {
-                peers[peerId]?.pairingPending = false
+                peers[peerId]?.let {
+                    it.pairingPending = false
+                    it.pairRequestedKey = null
+                }
                 publishPeerList()
             }
             "unpair" -> {
+                if (!isTrusted) return
                 trustedKeys.remove(peerId)
                 saveTrusted()
                 publishPeerList()
@@ -1113,6 +1211,7 @@ class WeaveService : Service() {
                 s = connectBlocking(addr) ?: return@launch
             }
             try {
+                s.pairRequestedKey = s.info.publicKeyB64
                 s.channel?.sendJson(
                     JSONObject().put("type", "pair_request").put("device", localInfo().toJson()),
                 )
@@ -1127,10 +1226,12 @@ class WeaveService : Service() {
     fun acceptPair(deviceId: String) {
         scope.launch {
             val s = peers[deviceId] ?: return@launch
+            if (!s.pairingPending || s.channel == null) return@launch
+            val info = s.info
             s.channel?.sendJson(
                 JSONObject().put("type", "pair_accept").put("device", localInfo().toJson()),
             )
-            trustPeer(s.info)
+            trustPeer(info)
         }
     }
 
@@ -1198,8 +1299,7 @@ class WeaveService : Service() {
             .edit()
             .putString("mesh_account_key", key.trim())
             .apply()
-        bleContinuity?.startAdvertising(key.trim().ifEmpty { null })
-        _statusFlow.value = "BLE Continuity Mesh Account Key updated"
+        _statusFlow.value = "Mesh Passphrase updated"
     }
 
     @Suppress("MissingPermission")
@@ -1367,6 +1467,7 @@ class WeaveService : Service() {
                         put("type", "file_server_info")
                         put("port", fs.port)
                         put("token", fs.token)
+                        put("secure", true)
                     },
                 )
             }

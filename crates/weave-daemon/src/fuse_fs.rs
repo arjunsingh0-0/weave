@@ -14,6 +14,8 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
 
+use weave_protocol::BlockingSecureStream;
+
 use crate::state::{PeerFileServerEndpoint, WeaveCore};
 
 const TTL: Duration = Duration::from_secs(30);
@@ -714,15 +716,11 @@ fn fetch_json_sync<T: serde::de::DeserializeOwned>(
     ep: &PeerFileServerEndpoint,
     path: &str,
 ) -> Result<T> {
-    let mut sock = connect_with_strict_timeout(ep)?;
+    let sock = connect_with_strict_timeout(ep)?;
     sock.set_read_timeout(Some(JSON_READ_TIMEOUT))?;
     sock.set_write_timeout(Some(JSON_READ_TIMEOUT))?;
-    let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {}:{}\r\nX-Weave-Token: {}\r\nConnection: close\r\n\r\n",
-        ep.host_ip, ep.port, ep.token
-    );
-    sock.write_all(req.as_bytes())?;
-    sock.flush()?;
+    let mut sock = BlockingSecureStream::connect(sock, &ep.token)?;
+    sock.send_request(format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes())?;
     let mut raw = Vec::new();
     sock.read_to_end(&mut raw)?;
     let sep = raw
@@ -738,15 +736,11 @@ fn download_http_to_file(
     dest: &PathBuf,
 ) -> Result<()> {
     let started = Instant::now();
-    let mut sock = connect_with_strict_timeout(ep)?;
+    let sock = connect_with_strict_timeout(ep)?;
     sock.set_read_timeout(Some(FILE_READ_TIMEOUT))?;
     sock.set_write_timeout(Some(FILE_READ_TIMEOUT))?;
-    let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {}:{}\r\nX-Weave-Token: {}\r\nConnection: close\r\n\r\n",
-        ep.host_ip, ep.port, ep.token
-    );
-    sock.write_all(req.as_bytes())?;
-    sock.flush()?;
+    let mut sock = BlockingSecureStream::connect(sock, &ep.token)?;
+    sock.send_request(format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes())?;
 
     // Read headers first
     let mut header_buf = Vec::with_capacity(1024);

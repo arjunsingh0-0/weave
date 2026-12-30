@@ -8,6 +8,7 @@ import android.provider.MediaStore
 import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
+import org.weave.android.protocol.WeaveSecureStream
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.BufferedReader
@@ -22,8 +23,8 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * High-speed multi-threaded binary HTTP file & album server (port 42422) authenticated by a
- * per-session 256-bit random token exchanged ONLY over Weave's E2EE control channel.
+ * Multi-threaded file & album server (port 42422): HTTP inside [WeaveSecureStream], keyed by a
+ * per-run 256-bit random token exchanged ONLY over Weave's E2EE control channel.
  *
  * Serves ALL MediaStore albums (`Camera`, `Screenshots`, `WhatsApp Images`, etc.) and raw
  * binary photo/video streams in 64KB chunks with zero Base64/JSON overhead so GNOME Files
@@ -63,70 +64,65 @@ class WeaveFileServer(private val context: Context) {
     private fun handleClient(socket: Socket) {
         socket.use { sock ->
             sock.soTimeout = 15_000
-            val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8))
-            val out = BufferedOutputStream(sock.getOutputStream(), 64 * 1024)
-
-            val reqLine = reader.readLine() ?: return
-            val parts = reqLine.split(" ")
-            if (parts.size < 2) return
-            val method = parts[0]
-            val target = parts[1]
-
-            var authToken: String? = null
-            while (true) {
-                val line = reader.readLine() ?: break
-                if (line.isEmpty()) break
-                val idx = line.indexOf(':')
-                if (idx > 0 && line.substring(0, idx).equals("X-Weave-Token", ignoreCase = true)) {
-                    authToken = line.substring(idx + 1).trim()
-                }
+            try {
+                // Only a peer holding our token can produce a request that decrypts.
+                val secure = WeaveSecureStream.accept(sock.getInputStream(), sock.getOutputStream(), token)
+                val out = BufferedOutputStream(secure.output, 64 * 1024)
+                respond(BufferedReader(InputStreamReader(secure.input, Charsets.UTF_8)), out)
+                out.flush()
+                secure.finish()
+            } catch (e: Exception) {
+                Log.d("WeaveFileSrv", "request dropped: ${e.message}")
             }
+        }
+    }
 
-            if (authToken != token) {
-                sendText(out, "403 Forbidden", "text/plain", "Unauthorized")
-                return
+    private fun respond(reader: BufferedReader, out: BufferedOutputStream) {
+        val reqLine = reader.readLine() ?: return
+        val parts = reqLine.split(" ")
+        if (parts.size < 2) return
+        val method = parts[0]
+        val target = parts[1]
+
+        val qIdx = target.indexOf('?')
+        val path = if (qIdx >= 0) target.substring(0, qIdx) else target
+        val query = if (qIdx >= 0) parseQuery(target.substring(qIdx + 1)) else emptyMap()
+        val headOnly = method.equals("HEAD", ignoreCase = true)
+
+        when (path) {
+            "/albums" -> {
+                val json = listAlbumsJson()
+                sendText(out, "200 OK", "application/json; charset=utf-8", json)
             }
-
-            val qIdx = target.indexOf('?')
-            val path = if (qIdx >= 0) target.substring(0, qIdx) else target
-            val query = if (qIdx >= 0) parseQuery(target.substring(qIdx + 1)) else emptyMap()
-            val headOnly = method.equals("HEAD", ignoreCase = true)
-
-            when (path) {
-                "/albums" -> {
-                    val json = listAlbumsJson()
-                    sendText(out, "200 OK", "application/json; charset=utf-8", json)
-                }
-                "/album" -> {
-                    val name = query["name"] ?: ""
-                    val json = listAlbumItemsJson(name)
-                    sendText(out, "200 OK", "application/json; charset=utf-8", json)
-                }
-                "/downloads" -> {
-                    val json = listDownloadsJson()
-                    sendText(out, "200 OK", "application/json; charset=utf-8", json)
-                }
-                "/media" -> {
-                    val id = query["id"]?.toLongOrNull()
-                    val isVideo = query["video"] == "1"
-                    if (id == null) {
-                        sendText(out, "400 Bad Request", "text/plain", "missing id")
-                        return
-                    }
-                    streamMediaItem(out, id, isVideo, headOnly)
-                }
-                "/download" -> {
-                    val name = File(query["name"] ?: "").name
-                    val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-                    val file = File(dir, name)
-                    if (!file.isFile || !file.canRead()) {
-                        sendText(out, "404 Not Found", "text/plain", "not found")
-                        return
-                    }
-                    streamLocalFile(out, file, headOnly)
-                }
-                else -> sendText(out, "404 Not Found", "text/plain", "not found")
+            "/album" -> {
+                val name = query["name"] ?: ""
+                val json = listAlbumItemsJson(name)
+                sendText(out, "200 OK", "application/json; charset=utf-8", json)
             }
+            "/downloads" -> {
+                val json = listDownloadsJson()
+                sendText(out, "200 OK", "application/json; charset=utf-8", json)
+            }
+            "/media" -> {
+                val id = query["id"]?.toLongOrNull()
+                val isVideo = query["video"] == "1"
+                if (id == null) {
+                    sendText(out, "400 Bad Request", "text/plain", "missing id")
+                    return
+                }
+                streamMediaItem(out, id, isVideo, headOnly)
+            }
+            "/download" -> {
+                val name = File(query["name"] ?: "").name
+                val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                val file = File(dir, name)
+                if (!file.isFile || !file.canRead()) {
+                    sendText(out, "404 Not Found", "text/plain", "not found")
+                    return
+                }
+                streamLocalFile(out, file, headOnly)
+            }
+            else -> sendText(out, "404 Not Found", "text/plain", "not found")
         }
     }
 

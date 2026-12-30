@@ -6,7 +6,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use tokio::fs::File;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
@@ -14,9 +15,10 @@ use tokio::sync::{RwLock, broadcast, mpsc};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 use weave_protocol::{
-    ClipboardPayload, DeviceIdentity, DeviceInfo, DeviceKind, DiscoveryBeacon, EncryptedChannel,
-    FileOffer, HandoffItem, RemoteFileEntry, WeaveMessage, perform_client_handshake,
-    perform_server_handshake,
+    ClipboardPayload, DeviceIdentity, DeviceInfo, DeviceKind, DiscoveryBeacon,
+    FileOffer, HandoffItem, HandshakeResult, MeshRole, PROTOCOL_VERSION, RemoteFileEntry,
+    WeaveMessage, derive_mesh_key, mesh_proof, perform_client_handshake, perform_server_handshake,
+    verify_mesh_proof,
 };
 
 use crate::audio::CallAudioCoordinator;
@@ -169,8 +171,24 @@ struct LivePeer {
     session_id: u64,
     file_server: Option<PeerFileServerEndpoint>,
     pairing_pending: bool,
+    /// Public key we sent a `PairRequest` to. Only a `PairAccept` from this key is honoured.
+    pair_requested_key: Option<String>,
     last_seen: DateTime<Utc>,
 }
+
+/// Facts about one encrypted session, fixed by its handshake. Trust decisions use these rather
+/// than anything the peer claims later.
+struct SessionContext {
+    peer_key_b64: String,
+    channel_binding: [u8; 32],
+    is_initiator: bool,
+    mesh_proof_seen: AtomicBool,
+}
+
+/// First protocol version that understands `MeshProof`.
+const MESH_PROOF_MIN_VERSION: u16 = 2;
+/// Wrong passphrase proofs tolerated per minute, across all peers, to stop online guessing.
+const MESH_MAX_FAILURES_PER_MINUTE: u32 = 5;
 
 struct OutgoingTransfer {
     peer_id: String,
@@ -223,6 +241,10 @@ pub struct WeaveCore {
     pending_proximity_nonce: RwLock<Option<String>>,
     connecting_peers: RwLock<HashSet<String>>,
     next_session_id: AtomicU64,
+    /// Stretched Mesh Passphrase, cached with the passphrase it came from (derivation is slow)
+    mesh_key_cache: tokio::sync::Mutex<Option<(String, [u8; 32])>>,
+    /// (window start, failures in window)
+    mesh_failures: std::sync::Mutex<(Instant, u32)>,
 }
 
 impl WeaveCore {
@@ -240,11 +262,10 @@ impl WeaveCore {
                         kind: tp.kind,
                         os_name: tp.os_name.clone(),
                         public_key_b64: tp.public_key_b64.clone(),
-                        protocol_version: weave_protocol::PROTOCOL_VERSION,
+                        protocol_version: PROTOCOL_VERSION,
                         battery_percent: None,
                         charging: None,
                         capabilities: Default::default(),
-                        mesh_tag: None,
                         alt_addresses: tp.alt_addresses.clone(),
                     },
                     address: tp.last_address.clone(),
@@ -253,6 +274,7 @@ impl WeaveCore {
                     session_id: 0,
                     file_server: None,
                     pairing_pending: false,
+                    pair_requested_key: None,
                     last_seen: Utc::now(),
                 },
             );
@@ -290,6 +312,8 @@ impl WeaveCore {
             pending_proximity_nonce: RwLock::new(None),
             connecting_peers: RwLock::new(HashSet::new()),
             next_session_id: AtomicU64::new(1),
+            mesh_key_cache: tokio::sync::Mutex::new(None),
+            mesh_failures: std::sync::Mutex::new((Instant::now(), 0)),
         });
 
         // On-demand kernel inotify camera activator: remote cameras stay OFF until Google Meet /
@@ -393,10 +417,10 @@ impl WeaveCore {
             .read()
             .await
             .as_ref()
-            .map(|s| (s.port, s.token.clone()));
+            .map(|srv| (srv.port, srv.token.clone()));
         if let Some((port, token)) = info {
             let _ = self
-                .send_to_peer(peer_id, WeaveMessage::FileServerInfo { port, token })
+                .send_to_peer(peer_id, WeaveMessage::FileServerInfo { port, token, secure: true })
                 .await;
         }
     }
@@ -539,7 +563,6 @@ impl WeaveCore {
                     battery_percent: beacon.battery_percent,
                     charging: None,
                     capabilities: Default::default(),
-                    mesh_tag: None,
                     alt_addresses: Vec::new(),
                 },
                 address: Some(addr_str.clone()),
@@ -548,6 +571,7 @@ impl WeaveCore {
                 session_id: 0,
                 file_server: None,
                 pairing_pending: false,
+                pair_requested_key: None,
                 last_seen: Utc::now(),
             });
             let mut dirty = !existed;
@@ -595,8 +619,7 @@ impl WeaveCore {
         let local_info = self.local_device_info().await;
         let hs = perform_client_handshake(stream, &self.identity, local_info).await?;
         let peer_id = hs.peer.device_id.clone();
-        self.register_connected_channel(hs.peer, hs.sas_code, Some(addr.to_string()), hs.channel)
-            .await?;
+        self.register_connected_channel(hs, Some(addr.to_string())).await?;
         Ok(peer_id)
     }
 
@@ -604,17 +627,21 @@ impl WeaveCore {
         let _ = stream.set_nodelay(true);
         let local_info = self.local_device_info().await;
         let hs = perform_server_handshake(stream, &self.identity, local_info).await?;
-        self.register_connected_channel(hs.peer, hs.sas_code, Some(remote.to_string()), hs.channel)
-            .await
+        self.register_connected_channel(hs, Some(remote.to_string())).await
     }
 
     async fn register_connected_channel(
         self: &Arc<Self>,
-        peer: DeviceInfo,
-        sas_code: String,
+        hs: HandshakeResult,
         address: Option<String>,
-        mut channel: EncryptedChannel,
     ) -> Result<()> {
+        let HandshakeResult { peer, sas_code, channel_binding, is_initiator, channel } = hs;
+        let session = SessionContext {
+            peer_key_b64: peer.public_key_b64.clone(),
+            channel_binding,
+            is_initiator,
+            mesh_proof_seen: AtomicBool::new(false),
+        };
         // If already trusted, verify public key matches pinned Ed25519 identity!
         if let Some(pinned) = self.trusted.read().await.get(&peer.device_id) {
             if pinned.public_key_b64 != peer.public_key_b64 {
@@ -640,47 +667,22 @@ impl WeaveCore {
                 session_id: my_session_id,
                 file_server: None,
                 pairing_pending: false,
+                pair_requested_key: None,
                 last_seen: Utc::now(),
             });
+            if entry.info.public_key_b64 != peer.public_key_b64 {
+                // A different identity now holds this device ID: a pairing prompt raised by the
+                // previous one must not carry over to it.
+                entry.pairing_pending = false;
+            }
             entry.info = peer.clone();
             if address.is_some() {
                 entry.address = address.clone();
             }
             entry.sas_code = Some(sas_code.clone());
-            entry.tx = Some(tx);
+            entry.tx = Some(tx.clone());
             entry.session_id = my_session_id;
             entry.last_seen = Utc::now();
-        }
-
-        // Weave Mesh Passphrase Auto-Trust: if BOTH devices carry the exact same non-empty
-        // Weave Mesh Passphrase tag (SHA-256), automatically trust & link seamlessly like Apple ID!
-        let local_mesh_tag = self
-            .settings
-            .read()
-            .await
-            .mesh_account_key
-            .as_deref()
-            .and_then(weave_protocol::derive_mesh_tag_hex);
-        if let (Some(my_tag), Some(peer_tag)) = (local_mesh_tag, peer.mesh_tag.as_ref()) {
-            if &my_tag == peer_tag && !self.trusted.read().await.contains_key(&peer_id) {
-                info!(
-                    "Weave Mesh Passphrase matched for {peer_name} ({peer_id}) — auto-trusting device!"
-                );
-                let mut trusted = self.trusted.write().await;
-                trusted.insert(
-                    peer_id.clone(),
-                    TrustedPeer {
-                        device_id: peer.device_id.clone(),
-                        device_name: peer.device_name.clone(),
-                        kind: peer.kind,
-                        os_name: peer.os_name.clone(),
-                        public_key_b64: peer.public_key_b64.clone(),
-                        last_address: address.clone(),
-                        alt_addresses: peer.alt_addresses.clone(),
-                    },
-                );
-                let _ = self.config.save_trusted_peers(&trusted);
-            }
         }
 
         // Persist latest LAN + Tailscale alt_addresses for trusted peers so cross-network failover is instant!
@@ -712,116 +714,70 @@ impl WeaveCore {
         }
 
         info!("encrypted session #{my_session_id} established with {peer_name} ({peer_id}), SAS={sas_code}");
-        if self.trusted.read().await.contains_key(&peer_id) {
-            self.announce_file_server_to(&peer_id).await;
-            // If Deskflow Server is already active on this PC for this peer (e.g. peer just booted
-            // onto SDDM/GDM login screen, logged out, or handed over to user weaved),
-            // hot-swap the live channel and automatically re-attach with zero clicks!
-            let live_tx_opt = self.peers.read().await.get(&peer_id).and_then(|p| p.tx.clone());
-            if let Some(live_tx) = live_tx_opt {
-                if let Some(edge) = self
-                    .universal_control
-                    .reattach_server_peer(&peer_id, live_tx)
-                    .await
-                {
-                    let opp = crate::universal_control::opposite_edge(&edge);
-                    info!("Auto-reattaching Deskflow to {peer_name} (return_edge={opp})");
-                    let _ = self
-                        .send_to_peer(
-                            &peer_id,
-                            WeaveMessage::UniversalControl {
-                                action: "start".into(),
-                                message: String::new(),
-                                edge: opp.into(),
-                                pos_norm: 0.5,
-                            },
-                        )
+        if self.is_trusted_key(&peer_id, &peer.public_key_b64).await {
+            self.activate_trusted_session(&peer).await;
+        }
+        // The side that dialled proves the passphrase first; the other side answers only a valid
+        // proof, so a stranger connecting to us learns nothing they could test guesses against.
+        if session.is_initiator && peer.protocol_version >= MESH_PROOF_MIN_VERSION {
+            let core = Arc::clone(self);
+            let binding = session.channel_binding;
+            let peer_key = session.peer_key_b64.clone();
+            let proof_tx = tx.clone();
+            tokio::spawn(async move {
+                if let Some(key) = core.mesh_key().await {
+                    let proof = mesh_proof(
+                        &key,
+                        MeshRole::Initiator,
+                        &binding,
+                        &core.identity.verifying_key_b64,
+                        &peer_key,
+                    );
+                    let _ = proof_tx
+                        .send(WeaveMessage::MeshProof { proof_b64: B64.encode(proof) })
                         .await;
                 }
-            }
-            // Auto-arm this trusted peer's dedicated standby virtual camera slot
-            // (Phone -> /dev/video10, Desktop -> /dev/video11) with LED OFF until Meet/OBS opens it!
-            if self.settings.read().await.continuity_camera {
-                let slot = CameraSlot::from_device_kind(&format!("{:?}", peer.kind));
-                let arm_core = Arc::clone(self);
-                let arm_pid = peer_id.clone();
-                let arm_name = peer_name.clone();
-                tokio::spawn(async move {
-                    if let Ok((path, already_busy, _)) = arm_core
-                        .camera
-                        .arm_slot(slot, &arm_pid, &arm_name, true, arm_core.camera_demand_tx.clone())
-                        .await
-                    {
-                        if already_busy {
-                            let _ = arm_core
-                                .camera_demand_tx
-                                .try_send(CameraDemandEvent::Start {
-                                    slot,
-                                    peer_id: arm_pid,
-                                    include_mic: true,
-                                });
-                        } else {
-                            debug!("Standby camera {} ready on {} for {}", slot.label(), path, arm_name);
-                        }
-                    }
-                });
-            }
-            // Gentle one-shot low-battery nudge (<= 15% and not charging)
-            if let Some(pct) = peer.battery_percent {
-                if pct <= 15 && peer.charging != Some(true) {
-                    let mut notified = self.low_battery_notified.write().await;
-                    if notified.insert(peer_id.clone()) {
-                        let _ = self.events.send(DaemonEvent::NotificationReceived {
-                            from_device_id: peer_id.clone(),
-                            from_device_name: peer_name.clone(),
-                            notification_id: format!("low-bat-{peer_id}"),
-                            app_name: "Weave Battery".into(),
-                            title: format!("{peer_name} Low Battery ({pct}%)"),
-                            body: "Plug in soon to keep Continuity active.".into(),
-                            can_reply: false,
-                        });
-                    }
-                } else if pct >= 25 {
-                    self.low_battery_notified.write().await.remove(&peer_id);
-                }
-            }
+            });
         }
+        drop(tx);
         let _ = self.events.send(DaemonEvent::DevicesChanged);
 
         let core = Arc::clone(self);
         tokio::spawn(async move {
+            // Reading and writing run independently. `recv` must never be cancelled part-way
+            // through a frame, so the select below may only drop it when the session is over.
+            let (mut sender, mut receiver) = channel.split();
+            let writer_name = peer_name.clone();
+            let mut writer = tokio::spawn(async move {
+                while let Some(msg) = rx.recv().await {
+                    if let Err(e) = sender.send(&msg).await {
+                        warn!("send to {writer_name} failed: {e}");
+                        break;
+                    }
+                }
+            });
             loop {
-                tokio::select! {
-                    maybe_out = rx.recv() => {
-                        match maybe_out {
-                            Some(msg) => {
-                                if let Err(e) = channel.send(&msg).await {
-                                    warn!("send to {peer_name} failed: {e}");
-                                    break;
-                                }
-                            }
-                            None => break,
+                let incoming = tokio::select! {
+                    _ = &mut writer => break,
+                    incoming = receiver.recv() => incoming,
+                };
+                match incoming {
+                    Ok(Some(msg)) => {
+                        if let Err(e) = core.handle_peer_message(&peer_id, &session, msg).await {
+                            warn!("error handling message from {peer_name}: {e}");
                         }
                     }
-                    incoming = channel.recv() => {
-                        match incoming {
-                            Ok(Some(msg)) => {
-                                if let Err(e) = core.handle_peer_message(&peer_id, msg).await {
-                                    warn!("error handling message from {peer_name}: {e}");
-                                }
-                            }
-                            Ok(None) => {
-                                info!("peer {peer_name} session #{my_session_id} disconnected");
-                                break;
-                            }
-                            Err(e) => {
-                                warn!("recv from {peer_name} session #{my_session_id} failed: {e}");
-                                break;
-                            }
-                        }
+                    Ok(None) => {
+                        info!("peer {peer_name} session #{my_session_id} disconnected");
+                        break;
+                    }
+                    Err(e) => {
+                        warn!("recv from {peer_name} session #{my_session_id} failed: {e}");
+                        break;
                     }
                 }
             }
+            writer.abort();
 
             // CRITICAL: Only clear live state if no newer session superseded this socket!
             let still_current = {
@@ -872,8 +828,177 @@ impl WeaveCore {
         Ok(())
     }
 
-    async fn handle_peer_message(self: &Arc<Self>, peer_id: &str, msg: WeaveMessage) -> Result<()> {
-        let is_trusted = self.trusted.read().await.contains_key(peer_id);
+    /// True when `device_id` is trusted *and* `key_b64` is the identity we pinned for it.
+    async fn is_trusted_key(&self, device_id: &str, key_b64: &str) -> bool {
+        self.trusted
+            .read()
+            .await
+            .get(device_id)
+            .is_some_and(|tp| tp.public_key_b64 == key_b64)
+    }
+
+    /// Stretched key for the configured Mesh Passphrase, or `None` when no passphrase is set.
+    async fn mesh_key(&self) -> Option<[u8; 32]> {
+        let passphrase = self.settings.read().await.mesh_account_key.clone()?;
+        let mut cache = self.mesh_key_cache.lock().await;
+        if let Some((cached_for, key)) = cache.as_ref() {
+            if *cached_for == passphrase {
+                return Some(*key);
+            }
+        }
+        let input = passphrase.clone();
+        let key = tokio::task::spawn_blocking(move || derive_mesh_key(&input))
+            .await
+            .ok()??;
+        *cache = Some((passphrase, key));
+        Some(key)
+    }
+
+    fn mesh_guessing_blocked(&self) -> bool {
+        let mut f = self.mesh_failures.lock().unwrap();
+        if f.0.elapsed() > Duration::from_secs(60) {
+            *f = (Instant::now(), 0);
+        }
+        f.1 >= MESH_MAX_FAILURES_PER_MINUTE
+    }
+
+    /// Checks a peer's Mesh Passphrase proof and trusts the identity that owns this session.
+    async fn handle_mesh_proof(
+        self: &Arc<Self>,
+        peer_id: &str,
+        session: &SessionContext,
+        proof_b64: &str,
+    ) -> Result<()> {
+        // One attempt per session, and a global limit on wrong answers.
+        if session.mesh_proof_seen.swap(true, Ordering::Relaxed) || self.mesh_guessing_blocked() {
+            return Ok(());
+        }
+        let Some(key) = self.mesh_key().await else {
+            return Ok(());
+        };
+        let own_key = self.identity.verifying_key_b64.as_str();
+        let peer_key = session.peer_key_b64.as_str();
+        let (prover, initiator_key, responder_key) = if session.is_initiator {
+            (MeshRole::Responder, own_key, peer_key)
+        } else {
+            (MeshRole::Initiator, peer_key, own_key)
+        };
+        let proof = B64.decode(proof_b64).unwrap_or_default();
+        let binding = &session.channel_binding;
+        if !verify_mesh_proof(&key, prover, binding, initiator_key, responder_key, &proof) {
+            self.mesh_failures.lock().unwrap().1 += 1;
+            warn!("Mesh Passphrase proof from {peer_id} did not match");
+            return Ok(());
+        }
+
+        let (info, tx) = {
+            let peers = self.peers.read().await;
+            let p = peers.get(peer_id).ok_or_else(|| anyhow!("peer missing"))?;
+            if p.info.public_key_b64 != session.peer_key_b64 {
+                return Err(anyhow!("session was replaced by another identity"));
+            }
+            (p.info.clone(), p.tx.clone())
+        };
+        if !session.is_initiator {
+            if let Some(tx) = tx {
+                let reply =
+                    mesh_proof(&key, MeshRole::Responder, binding, initiator_key, responder_key);
+                tx.send(WeaveMessage::MeshProof { proof_b64: B64.encode(reply) }).await?;
+            }
+        }
+        if !self.is_trusted_key(peer_id, &session.peer_key_b64).await {
+            info!("Mesh Passphrase verified for {} ({peer_id}); trusting device", info.device_name);
+            self.trust_peer(info.clone()).await?;
+            self.activate_trusted_session(&info).await;
+        }
+        Ok(())
+    }
+
+    /// Work that starts once a connected peer is trusted: file server, Deskflow, standby camera.
+    async fn activate_trusted_session(self: &Arc<Self>, peer: &DeviceInfo) {
+        let peer_id = peer.device_id.as_str();
+        let peer_name = peer.device_name.clone();
+        self.announce_file_server_to(peer_id).await;
+        // If Deskflow Server is already active on this PC for this peer (e.g. peer just booted
+        // onto SDDM/GDM login screen, logged out, or handed over to user weaved),
+        // hot-swap the live channel and automatically re-attach with zero clicks!
+        let live_tx_opt = self.peers.read().await.get(peer_id).and_then(|p| p.tx.clone());
+        if let Some(live_tx) = live_tx_opt {
+            if let Some(edge) = self
+                .universal_control
+                .reattach_server_peer(peer_id, live_tx)
+                .await
+            {
+                let opp = crate::universal_control::opposite_edge(&edge);
+                info!("Auto-reattaching Deskflow to {peer_name} (return_edge={opp})");
+                let _ = self
+                    .send_to_peer(
+                        peer_id,
+                        WeaveMessage::UniversalControl {
+                            action: "start".into(),
+                            message: String::new(),
+                            edge: opp.into(),
+                            pos_norm: 0.5,
+                        },
+                    )
+                    .await;
+            }
+        }
+        // Auto-arm this trusted peer's dedicated standby virtual camera slot
+        // (Phone -> /dev/video10, Desktop -> /dev/video11) with LED OFF until Meet/OBS opens it!
+        if self.settings.read().await.continuity_camera {
+            let slot = CameraSlot::from_device_kind(&format!("{:?}", peer.kind));
+            let arm_core = Arc::clone(self);
+            let arm_pid = peer_id.to_string();
+            let arm_name = peer_name.clone();
+            tokio::spawn(async move {
+                if let Ok((path, already_busy, _)) = arm_core
+                    .camera
+                    .arm_slot(slot, &arm_pid, &arm_name, true, arm_core.camera_demand_tx.clone())
+                    .await
+                {
+                    if already_busy {
+                        let _ = arm_core
+                            .camera_demand_tx
+                            .try_send(CameraDemandEvent::Start {
+                                slot,
+                                peer_id: arm_pid,
+                                include_mic: true,
+                            });
+                    } else {
+                        debug!("Standby camera {} ready on {} for {}", slot.label(), path, arm_name);
+                    }
+                }
+            });
+        }
+        // Gentle one-shot low-battery nudge (<= 15% and not charging)
+        if let Some(pct) = peer.battery_percent {
+            if pct <= 15 && peer.charging != Some(true) {
+                let mut notified = self.low_battery_notified.write().await;
+                if notified.insert(peer_id.to_string()) {
+                    let _ = self.events.send(DaemonEvent::NotificationReceived {
+                        from_device_id: peer_id.to_string(),
+                        from_device_name: peer_name.clone(),
+                        notification_id: format!("low-bat-{peer_id}"),
+                        app_name: "Weave Battery".into(),
+                        title: format!("{peer_name} Low Battery ({pct}%)"),
+                        body: "Plug in soon to keep Continuity active.".into(),
+                        can_reply: false,
+                    });
+                }
+            } else if pct >= 25 {
+                self.low_battery_notified.write().await.remove(peer_id);
+            }
+        }
+    }
+
+    async fn handle_peer_message(
+        self: &Arc<Self>,
+        peer_id: &str,
+        session: &SessionContext,
+        msg: WeaveMessage,
+    ) -> Result<()> {
+        let is_trusted = self.is_trusted_key(peer_id, &session.peer_key_b64).await;
         let peer_name = self
             .peers
             .read()
@@ -884,11 +1009,17 @@ impl WeaveCore {
 
         match msg {
             WeaveMessage::PairRequest { device } => {
+                if device.device_id != peer_id || device.public_key_b64 != session.peer_key_b64 {
+                    return Err(anyhow!("SECURITY: PairRequest names a different device"));
+                }
                 let sas = {
                     let mut peers = self.peers.write().await;
                     let entry = peers
                         .get_mut(peer_id)
                         .ok_or_else(|| anyhow!("peer missing"))?;
+                    if entry.info.public_key_b64 != session.peer_key_b64 {
+                        return Err(anyhow!("session was replaced by another identity"));
+                    }
                     entry.info = device;
                     entry.pairing_pending = true;
                     entry.sas_code.clone().unwrap_or_default()
@@ -901,14 +1032,35 @@ impl WeaveCore {
                 let _ = self.events.send(DaemonEvent::DevicesChanged);
             }
             WeaveMessage::PairAccept { device } => {
+                if device.device_id != peer_id || device.public_key_b64 != session.peer_key_b64 {
+                    return Err(anyhow!("SECURITY: PairAccept names a different device"));
+                }
+                // Only an answer to a request the user made here counts as pairing.
+                let requested = self.peers.write().await.get_mut(peer_id).is_some_and(|p| {
+                    p.pair_requested_key
+                        .take_if(|k| *k == session.peer_key_b64)
+                        .is_some()
+                });
+                if !requested {
+                    return Err(anyhow!("SECURITY: ignoring PairAccept that was never requested"));
+                }
                 self.trust_peer(device).await?;
+                self.announce_file_server_to(peer_id).await;
+            }
+            WeaveMessage::MeshProof { proof_b64 } => {
+                self.handle_mesh_proof(peer_id, session, &proof_b64).await?;
             }
             WeaveMessage::PairReject { reason } => {
                 warn!("pair rejected by {peer_name}: {reason}");
                 if let Some(p) = self.peers.write().await.get_mut(peer_id) {
                     p.pairing_pending = false;
+                    p.pair_requested_key = None;
                 }
                 let _ = self.events.send(DaemonEvent::DevicesChanged);
+            }
+            // All operational messages strictly require the peer to be paired & trusted!
+            _ if !is_trusted => {
+                warn!("ignoring operational message from untrusted peer {peer_name}");
             }
             WeaveMessage::Unpair => {
                 self.trusted.write().await.remove(peer_id);
@@ -916,10 +1068,6 @@ impl WeaveCore {
                     .config
                     .save_trusted_peers(&*self.trusted.read().await);
                 let _ = self.events.send(DaemonEvent::DevicesChanged);
-            }
-            // All operational messages strictly require the peer to be paired & trusted!
-            _ if !is_trusted => {
-                warn!("ignoring operational message from untrusted peer {peer_name}");
             }
             WeaveMessage::Heartbeat {
                 battery_percent,
@@ -1379,7 +1527,10 @@ impl WeaveCore {
                     let _ = tx.send(res);
                 }
             }
-            WeaveMessage::FileServerInfo { port, token } => {
+            WeaveMessage::FileServerInfo { secure: false, .. } => {
+                warn!("{peer_name} runs an older Weave without encrypted file browsing; update it to browse its files");
+            }
+            WeaveMessage::FileServerInfo { port, token, secure: true } => {
                 let mut peers = self.peers.write().await;
                 if let Some(p) = peers.get_mut(peer_id) {
                     if let Some(addr) = p.address.as_deref() {
@@ -1649,10 +1800,11 @@ impl WeaveCore {
         self.ensure_connected(device_id).await?;
         let local = self.local_device_info().await;
         let (tx, sas) = {
-            let peers = self.peers.read().await;
+            let mut peers = self.peers.write().await;
             let p = peers
-                .get(device_id)
+                .get_mut(device_id)
                 .ok_or_else(|| anyhow!("unknown device {device_id}"))?;
+            p.pair_requested_key = Some(p.info.public_key_b64.clone());
             (
                 p.tx.clone().ok_or_else(|| anyhow!("device not connected"))?,
                 p.sas_code.clone().unwrap_or_default(),
@@ -1668,6 +1820,9 @@ impl WeaveCore {
             let p = peers
                 .get(device_id)
                 .ok_or_else(|| anyhow!("unknown device {device_id}"))?;
+            if !p.pairing_pending {
+                return Err(anyhow!("no pending pairing request from {device_id}"));
+            }
             (p.info.clone(), p.tx.clone())
         };
         self.trust_peer(info).await?;

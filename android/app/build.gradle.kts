@@ -70,4 +70,5 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     // Exact Ed25519 + X25519 + HKDF-SHA256 + ChaCha20-Poly1305 compatibility with Rust weaved
     implementation("org.bouncycastle:bcprov-jdk18on:1.80")
+    testImplementation("junit:junit:4.13.2")
 }

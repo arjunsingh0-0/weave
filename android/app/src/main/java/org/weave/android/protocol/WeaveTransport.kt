@@ -6,23 +6,13 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.EOFException
 import java.net.Socket
-import java.security.MessageDigest
 
-const val WEAVE_PROTOCOL_VERSION = 1
+/** v2 adds `mesh_proof` and the encrypted file server. Keep in step with Rust `PROTOCOL_VERSION`. */
+const val WEAVE_PROTOCOL_VERSION = 2
 const val WEAVE_DISCOVERY_PORT = 42420
 const val WEAVE_TCP_PORT = 42421
 const val WEAVE_MULTICAST_V4 = "239.255.77.77"
 const val WEAVE_DISCOVERY_MAGIC = "WEAVE_DISCOVERY_V1"
-
-fun deriveMeshTagHex(passphrase: String?): String? {
-    val trimmed = passphrase?.trim().orEmpty()
-    if (trimmed.isEmpty()) return null
-    val md = MessageDigest.getInstance("SHA-256")
-    md.update("weave-mesh-account-v1:".toByteArray(Charsets.UTF_8))
-    md.update(trimmed.toByteArray(Charsets.UTF_8))
-    val digest = md.digest()
-    return digest.take(8).joinToString("") { "%02x".format(it) }
-}
 
 data class PeerDeviceInfo(
     val deviceId: String,
@@ -31,8 +21,8 @@ data class PeerDeviceInfo(
     val osName: String,
     val publicKeyB64: String,
     val batteryPercent: Int? = null,
-    val meshTag: String? = null,
     val altAddresses: List<String> = emptyList(),
+    val protocolVersion: Int = WEAVE_PROTOCOL_VERSION,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("device_id", deviceId)
@@ -40,10 +30,9 @@ data class PeerDeviceInfo(
         put("kind", kind)
         put("os_name", osName)
         put("public_key_b64", publicKeyB64)
-        put("protocol_version", WEAVE_PROTOCOL_VERSION)
+        put("protocol_version", protocolVersion)
         if (batteryPercent != null) put("battery_percent", batteryPercent) else put("battery_percent", JSONObject.NULL)
         put("charging", JSONObject.NULL)
-        if (meshTag != null) put("mesh_tag", meshTag)
         if (altAddresses.isNotEmpty()) {
             put("alt_addresses", JSONArray().apply { altAddresses.forEach { put(it) } })
         }
@@ -72,7 +61,6 @@ data class PeerDeviceInfo(
                     if (s.isNotEmpty()) alts.add(s)
                 }
             }
-            val tag = if (obj.isNull("mesh_tag")) null else obj.optString("mesh_tag", "").takeIf { it.isNotEmpty() }
             return PeerDeviceInfo(
                 deviceId = obj.getString("device_id"),
                 deviceName = obj.getString("device_name"),
@@ -80,8 +68,8 @@ data class PeerDeviceInfo(
                 osName = obj.optString("os_name", "Linux"),
                 publicKeyB64 = obj.getString("public_key_b64"),
                 batteryPercent = if (obj.isNull("battery_percent")) null else obj.optInt("battery_percent"),
-                meshTag = tag,
                 altAddresses = alts,
+                protocolVersion = obj.optInt("protocol_version", 1),
             )
         }
     }
@@ -90,6 +78,10 @@ data class PeerDeviceInfo(
 data class HandshakeResult(
     val peer: PeerDeviceInfo,
     val sasCode: String,
+    /** Unique to this session and known only to its two ends. */
+    val channelBinding: ByteArray,
+    /** True when this side opened the connection. */
+    val isInitiator: Boolean,
     val channel: EncryptedChannel,
 )
 
@@ -135,7 +127,13 @@ object WeaveHandshake {
 
         val shared = WeaveCrypto.diffieHellman(ephPriv, peerEph)
         val sas = WeaveCrypto.deriveSasCode(localInfo.publicKeyB64, peerInfo.publicKeyB64, shared)
-        return HandshakeResult(peerInfo, sas, EncryptedChannel(socket, SessionCipher(shared, true)))
+        return HandshakeResult(
+            peerInfo,
+            sas,
+            WeaveMesh.channelBinding(shared),
+            true,
+            EncryptedChannel(socket, SessionCipher(shared, true)),
+        )
     }
 
     fun performServer(socket: Socket, identity: DeviceIdentity, localInfo: PeerDeviceInfo): HandshakeResult {
@@ -152,7 +150,13 @@ object WeaveHandshake {
 
         val shared = WeaveCrypto.diffieHellman(ephPriv, peerEph)
         val sas = WeaveCrypto.deriveSasCode(localInfo.publicKeyB64, peerInfo.publicKeyB64, shared)
-        return HandshakeResult(peerInfo, sas, EncryptedChannel(socket, SessionCipher(shared, false)))
+        return HandshakeResult(
+            peerInfo,
+            sas,
+            WeaveMesh.channelBinding(shared),
+            false,
+            EncryptedChannel(socket, SessionCipher(shared, false)),
+        )
     }
 
     private fun buildHello(identity: DeviceIdentity, info: PeerDeviceInfo, ephPubB64: String): JSONObject {

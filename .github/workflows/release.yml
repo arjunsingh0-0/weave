@@ -86,7 +86,7 @@ jobs:
           else
             VER_NAME="0.1.${GITHUB_RUN_NUMBER}"
           fi
-          gradle assembleRelease \
+          gradle testDebugUnitTest assembleRelease \
             -PweaveVersionCode="${GITHUB_RUN_NUMBER}" \
             -PweaveVersionName="${VER_NAME}" \
             -PweaveKeystorePath="${RUNNER_TEMP}/weave.keystore"

@@ -114,19 +114,30 @@ object WeaveCrypto {
     }
 }
 
+internal fun hkdfSha256(ikm: ByteArray, salt: ByteArray, info: String): ByteArray {
+    val gen = HKDFBytesGenerator(SHA256Digest())
+    gen.init(HKDFParameters(ikm, salt, info.toByteArray(Charsets.UTF_8)))
+    return ByteArray(32).also { gen.generateBytes(it, 0, it.size) }
+}
+
 /**
  * Matches Rust `weave_protocol::crypto::SessionCipher` (HKDF-SHA256 + ChaCha20-Poly1305 AEAD).
  */
-class SessionCipher(sharedSecret: ByteArray, isInitiator: Boolean) {
+class SessionCipher(
+    sharedSecret: ByteArray,
+    isInitiator: Boolean,
+    salt: ByteArray = "weave-session-salt-v1".toByteArray(Charsets.UTF_8),
+    c2sInfo: String = "weave-c2s-key",
+    s2cInfo: String = "weave-s2c-key",
+) {
     private val txKey: ByteArray
     private val rxKey: ByteArray
     private var txCounter: Long = 0L
     private var rxCounter: Long = 0L
 
     init {
-        val salt = "weave-session-salt-v1".toByteArray(Charsets.UTF_8)
-        val c2s = hkdfExpand(sharedSecret, salt, "weave-c2s-key".toByteArray(Charsets.UTF_8))
-        val s2c = hkdfExpand(sharedSecret, salt, "weave-s2c-key".toByteArray(Charsets.UTF_8))
+        val c2s = hkdfSha256(sharedSecret, salt, c2sInfo)
+        val s2c = hkdfSha256(sharedSecret, salt, s2cInfo)
         if (isInitiator) {
             txKey = c2s
             rxKey = s2c
@@ -134,14 +145,6 @@ class SessionCipher(sharedSecret: ByteArray, isInitiator: Boolean) {
             txKey = s2c
             rxKey = c2s
         }
-    }
-
-    private fun hkdfExpand(ikm: ByteArray, salt: ByteArray, info: ByteArray): ByteArray {
-        val gen = HKDFBytesGenerator(SHA256Digest())
-        gen.init(HKDFParameters(ikm, salt, info))
-        val out = ByteArray(32)
-        gen.generateBytes(out, 0, 32)
-        return out
     }
 
     private fun counterToNonce(counter: Long): ByteArray {

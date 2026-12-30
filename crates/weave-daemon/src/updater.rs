@@ -7,6 +7,8 @@ use tracing::{debug, info, warn};
 
 use crate::state::WeaveCore;
 
+const CHECKSUMS_ASSET: &str = "SHA256SUMS.txt";
+
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -17,6 +19,9 @@ pub struct UpdateCheckResult {
     pub update_available: bool,
     pub release_url: String,
     pub download_url: Option<String>,
+    /// File name of the asset behind `download_url`, as listed in `SHA256SUMS.txt`
+    pub asset_name: Option<String>,
+    pub checksums_url: Option<String>,
     pub notes: String,
 }
 
@@ -99,11 +104,15 @@ pub async fn check_github_update(repo: &str) -> Result<UpdateCheckResult> {
     };
 
     let arch = std::env::consts::ARCH;
-    let download_url = rel
+    let asset = rel
         .assets
         .iter()
         .find(|a| a.name.contains("linux") && a.name.contains(arch) && a.name.ends_with(".tar.gz"))
-        .or_else(|| rel.assets.iter().find(|a| a.name.ends_with(".tar.gz")))
+        .or_else(|| rel.assets.iter().find(|a| a.name.ends_with(".tar.gz")));
+    let checksums_url = rel
+        .assets
+        .iter()
+        .find(|a| a.name == CHECKSUMS_ASSET)
         .map(|a| a.browser_download_url.clone());
 
     Ok(UpdateCheckResult {
@@ -116,8 +125,42 @@ pub async fn check_github_update(repo: &str) -> Result<UpdateCheckResult> {
         latest_tag,
         update_available,
         release_url: rel.html_url,
-        download_url,
+        download_url: asset.map(|a| a.browser_download_url.clone()),
+        asset_name: asset.map(|a| a.name.clone()),
+        checksums_url,
         notes: rel.body.chars().take(300).collect(),
+    })
+}
+
+/// Checks a downloaded asset against the release's `SHA256SUMS.txt`. A missing list is an error.
+///
+/// This catches corrupted or mismatched downloads. The list lives in the same release, so it does
+/// not protect against someone who can publish releases to the repository.
+async fn verify_checksum(
+    file: &std::path::Path,
+    asset_name: &str,
+    checksums_url: Option<&str>,
+) -> Result<()> {
+    let url = checksums_url.ok_or_else(|| anyhow!("release has no {CHECKSUMS_ASSET}"))?;
+    let out = Command::new("curl").args(["-fsSL", url]).output().await?;
+    if !out.status.success() {
+        return Err(anyhow!("failed to download {CHECKSUMS_ASSET}"));
+    }
+    let expected = expected_checksum(&String::from_utf8_lossy(&out.stdout), asset_name)
+        .ok_or_else(|| anyhow!("{CHECKSUMS_ASSET} has no entry for {asset_name}"))?;
+    let actual = crate::transfer::compute_file_sha256(file).await?;
+    if actual != expected {
+        return Err(anyhow!("checksum mismatch for {asset_name}"));
+    }
+    Ok(())
+}
+
+/// Finds `asset_name` in `sha256sum` output (`<hex>  <name>` or `<hex> *<name>`).
+fn expected_checksum(sums: &str, asset_name: &str) -> Option<String> {
+    sums.lines().find_map(|line| {
+        let (hash, name) = line.trim().split_once(char::is_whitespace)?;
+        let name = name.trim_start().trim_start_matches('*');
+        (name == asset_name && hash.len() == 64).then(|| hash.to_ascii_lowercase())
     })
 }
 
@@ -146,6 +189,12 @@ pub async fn apply_linux_update(repo: &str) -> Result<String> {
     if !status.success() {
         let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
         return Err(anyhow!("failed to download update archive from {dl_url}"));
+    }
+
+    let asset_name = info.asset_name.as_deref().unwrap_or_default();
+    if let Err(e) = verify_checksum(&tarball, asset_name, info.checksums_url.as_deref()).await {
+        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+        return Err(e.context(format!("refusing to install Weave {}", info.latest_tag)));
     }
 
     let extract_dir = tmp_dir.join("extracted");
@@ -428,4 +477,18 @@ fn is_newer_version(latest: &str, current: &str) -> bool {
             .collect()
     };
     parse(latest) > parse(current)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::expected_checksum;
+
+    #[test]
+    fn finds_only_the_exact_asset() {
+        let h = "ab".repeat(32);
+        let sums = format!("{}  weave.apk\n{h}  weave-linux-x86_64.tar.gz\n", "cd".repeat(32));
+        assert_eq!(expected_checksum(&sums, "weave-linux-x86_64.tar.gz"), Some(h));
+        assert_eq!(expected_checksum(&sums, "linux-x86_64.tar.gz"), None);
+        assert_eq!(expected_checksum("", "weave.apk"), None);
+    }
 }

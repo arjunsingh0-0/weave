@@ -5,7 +5,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use weave_protocol::{
     DeviceCapabilities, DeviceIdentity, DeviceInfo, DeviceKind, PROTOCOL_VERSION,
-    derive_mesh_tag_hex,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -204,10 +203,6 @@ pub fn build_local_device_info(identity: &DeviceIdentity, settings: &WeaveSettin
             instant_hotspot: settings.instant_hotspot,
             proximity_unlock: settings.proximity_unlock,
         },
-        mesh_tag: settings
-            .mesh_account_key
-            .as_deref()
-            .and_then(derive_mesh_tag_hex),
         alt_addresses: Vec::new(),
     }
 }
